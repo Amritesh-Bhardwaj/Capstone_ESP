@@ -1,0 +1,448 @@
+"""Live state for the ESP-NOW mesh: nodes, directed links, radar, activity.
+
+Fed one serial line at a time (from any number of boards), stepped on a fixed
+interval, and read as a JSON-ready snapshot by ``dashboard/mesh_server.py``.
+
+What each link measures
+-----------------------
+Every directed link (receiver <- transmitter) takes its last ``N_FRAMES`` of
+CSI amplitude (a fixed count, not a fixed time: see N_FRAMES), drops null and pilot bins, applies the Hampel filter (the
+counting path, not the low-pass activity chain -- see CONTEXT.md section 13),
+and computes ``effective_rank``. Then, per link:
+
+* **Calibrated** (``har/rooms/mesh/profile.json`` from ``mesh_calibrate.py``):
+  active while ``|rank - empty median| / empty spread`` is past the link's
+  threshold. A level, so continuous walking reads as continuous activity, and
+  no warm-up is needed. Direction-free on purpose: people push the mesh link's
+  rank *down* (empty 34.2, occupied 7.4) where the room1 router link went *up*.
+* **Uncalibrated**: the 6 s vs 45 s contrast of ``presence_events`` on the
+  raw rank, now in either direction (|z|). It catches the *start* of motion
+  only -- steady motion becomes its own baseline -- and needs the 45 s warm-up.
+
+The radar adds motion of its own: a target whose distance keeps changing.
+
+What it cannot do, stated in the UI as well
+-------------------------------------------
+* CSI here detects **motion**. A still person is near-invisible to it
+  (DATA.md section 7). The radar covers that case; without radar a still
+  occupant reads as empty once the 45 s timeout passes.
+* Which link fired is a coarse hint at *where*, not a position estimate.
+* A calibration ages: room1's empty baseline drifted +0.578 in 70 min. The
+  snapshot carries the calibration's age so the page can say when it is stale.
+"""
+
+from __future__ import annotations
+
+import collections
+import dataclasses
+import time
+
+import numpy as np
+
+import count_features as cf
+import csi_pipeline as cp
+import mmwave
+import presence_events as pev
+
+STEP_S = 0.5           # detector cadence; the validated defaults assumed 0.5 s
+WINDOW_S = 4.0         # rank window, as in the counting path
+MIN_FRAMES = 40        # kept for the page's "too few frames" (10/s x 4 s)
+# Every reading uses exactly N_FRAMES frames, however long they took to arrive.
+# effective_rank falls with the number of frames even in an empty room
+# (measured 2026-12-01, empty recording thinned: 36/s -> 33.8, 20/s -> 29.3,
+# 15/s -> 26.1), so a time window turned lost packets -- people sitting in the
+# line of sight -- into fake "motion". With a fixed count the empty room read
+# 25.5 / 25.4 / 25.4 at 36 / 25 / 15 frames/s.
+N_FRAMES = 64
+MAX_SPAN_S = 6.0       # ...collected within this long, i.e. at least ~11 frames/s
+STALE_S = 3.0          # a node or link silent this long is shown offline
+USB_STALE_S = 7.0      # boards announce themselves every 5 s (MESH_NODE)
+RADAR_STALE_S = 2.0    # the radar reports every 100 ms
+MOVING_HOLD_S = 3.0    # "moving" for this long after the last motion event
+RATE_SPAN_S = 3.0
+HOLD_S = pev.TIMEOUT_S # "recent motion" for this long after the last activity
+STALE_CAL_MIN = 30.0   # DATA.md 5.3: a calibration is degraded after ~30 min
+
+# Radar motion: a present target whose distance spreads by this much (raw
+# units, cm per the datasheet) over RADAR_MOVE_S. PROVISIONAL: picked from one
+# unlabelled session (3 s std median 3.2, p90 9.7 with two people moving);
+# set it from the labelled walking/sitting recordings before quoting it.
+RADAR_MOVE_S = 3.0
+RADAR_MOVE_STD = 6.0
+# ...and the distance must change this many times in that window. With two
+# people the radar reports one target and switches between them: one jump
+# (325 -> 105 in the 2026-12-01 sitting recording) is a switch, not motion.
+RADAR_MIN_CHANGES = 4
+# Seated people barely move, and the radar lost both of them for 9 s in the
+# sitting recording, which read EMPTY. Hold "present" this long after the last
+# sighting -- the same idea as the motion timeout.
+RADAR_KEEP_S = 15.0
+# A link is active only after this many consecutive windows past its
+# threshold: one window at 6.2 against 5.9 while seated read as MOVING.
+ACTIVE_RUN = 2
+
+
+@dataclasses.dataclass
+class Link:
+    rx: str
+    tx: str
+    detector: pev.EventDetector
+    frames: collections.deque = dataclasses.field(default_factory=collections.deque)
+    rssi: collections.deque = dataclasses.field(default_factory=lambda: collections.deque(maxlen=200))
+    layout: object = None
+    layout_error: str | None = None
+    last_t: float = 0.0
+    rank: float | None = None
+    z: float = 0.0
+    event: bool = False            # active this step (calibrated level, or |z| event)
+    cal: dict | None = None        # this link's empty-room calibration, if any
+    level: float | None = None     # |rank - empty median| / empty spread
+    since_active: float = float("inf")
+    over_run: int = 0              # consecutive windows past the threshold
+    channel: int | None = None     # Wi-Fi channel the frames arrived on
+
+    @property
+    def score(self) -> float:
+        """One number on the event detector's scale: 3.0 is the threshold."""
+        if self.cal and self.level is not None:
+            return self.level / self.cal["threshold"] * pev.ENTER_Z
+        return abs(self.z)
+
+    def ready(self) -> bool:
+        return self.cal is not None or len(self.detector.long) >= self.detector.n_long
+
+
+class MeshEngine:
+    def __init__(self, expected_nodes: int = 3, mode: str = "live",
+                 step_s: float = STEP_S, window_s: float = WINDOW_S,
+                 profile: dict | None = None):
+        # A calibration is only valid for the reading it was made with: one
+        # from 4 s time windows would compare different quantities.
+        if profile and profile.get("frames") != N_FRAMES:
+            print(f"warning: calibration made with frames={profile.get('frames')}, engine uses "
+                  f"{N_FRAMES}; ignoring it -- re-run mesh_calibrate.py", flush=True)
+            profile = None
+        self.profile = profile
+        self.cal_mismatch: str | None = None
+        self.radar_track: collections.deque = collections.deque()   # (t, present, distance)
+        self.radar_since_motion = float("inf")
+        self.radar_last_seen = float("-inf")    # last report with a target
+        self.radar_local_t = float("-inf")      # last report printed by the radar node itself
+        self.expected_nodes = expected_nodes
+        self.mode = mode
+        self.step_s = step_s
+        self.window_s = window_s
+        self.links: dict = {}
+        self.nodes: dict = {}              # mac -> {"port", "last_rx", "last_tx"}
+        self.port_node: dict = {}          # port -> receiver mac
+        self.radar: dict | None = None     # latest decoded reading + where from
+        self.activity = {"state": "NO SIGNAL", "source": "-", "detail": "", "since": None, "zones": []}
+        self.events: collections.deque = collections.deque(maxlen=8)
+        self.started = None
+        self.rejected = 0
+
+    # -- input -------------------------------------------------------------
+
+    def _node(self, mac: str) -> dict:
+        return self.nodes.setdefault(mac, {"port": None, "last_rx": 0.0, "last_tx": 0.0, "last_usb": 0.0})
+
+    def _usb(self, mac: str, port: str, now: float) -> None:
+        """Any line on this port shows that node is plugged into this machine."""
+        node = self._node(mac)
+        node["port"], node["last_usb"] = port, now
+
+    def feed_line(self, line: str, port: str, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        if self.started is None:
+            self.started = now
+        if line.startswith("CSI_DATA,"):
+            parts = line.split(",", 3)
+            frame = cp.parse_line(line)
+            if frame is None or len(parts) < 4:
+                self.rejected += 1
+                return
+            rx, tx = parts[1], parts[2]
+            if not tx.startswith("1A:"):
+                return  # only mesh transmitters; firmware filters these too
+            self.port_node[port] = rx
+            self._usb(rx, port, now)
+            self._node(rx)["last_rx"] = now
+            self._node(tx)["last_tx"] = now
+            link = self.links.get((rx, tx))
+            if link is None:
+                link = Link(rx, tx, pev.EventDetector(self.step_s, confirm_level=None))
+                if self.profile:
+                    cal = self.profile.get("links", {}).get(f"{rx}|{tx}")
+                    # A calibration belongs to one channel: the empty room's
+                    # CSI on channel 6 says nothing about channel 13.
+                    if cal and cal.get("channel") == frame.channel:
+                        link.cal = cal
+                    elif cal:
+                        self.cal_mismatch = (f"calibration is for channel {cal.get('channel')}, "
+                                             f"link runs on {frame.channel}")
+                self.links[(rx, tx)] = link
+            link.channel = frame.channel
+            link.frames.append((now, frame.amplitude))
+            link.rssi.append(frame.rssi)
+            link.last_t = now
+            horizon = now - max(MAX_SPAN_S, RATE_SPAN_S) - 1.0
+            while link.frames and link.frames[0][0] < horizon:
+                link.frames.popleft()
+        elif line.startswith("MMWAVE,"):
+            reading = mmwave.parse_line(line)
+            if reading is not None:
+                # Relayed lines name the radar node; local ones come from the
+                # node on this port. If that is not known yet (no banner seen),
+                # keep the last known owner rather than flicker to "unknown".
+                local = self.port_node.get(port)
+                if local and reading.source is None:
+                    self._usb(local, port, now)
+                node = reading.source or local or (self.radar["node"] if self.radar else None)
+                if node:
+                    self._node(node)
+                self.radar = {"reading": reading, "t": now, "port": port, "node": node}
+                if reading.present:
+                    self.radar_last_seen = now
+                # Each report can arrive twice: printed by the radar node and
+                # relayed by a peer. Track one path only, or every distance
+                # change is counted twice and interleaved copies look like jumps.
+                if reading.source is None:
+                    self.radar_local_t = now
+                if reading.source is None or now - self.radar_local_t > 1.0:
+                    self.radar_track.append((now, reading.present, reading.distance))
+                while self.radar_track and self.radar_track[0][0] < now - RADAR_MOVE_S:
+                    self.radar_track.popleft()
+        elif line.startswith("MESH_NODE,"):
+            mac = line.split(",")[1].strip()
+            if mac.startswith("1A:"):
+                self.port_node[port] = mac
+                self._usb(mac, port, now)
+
+    # -- processing --------------------------------------------------------
+
+    def _update_link(self, link: Link, now: float) -> None:
+        if now - link.last_t > STALE_S:
+            link.event = False
+            link.since_active += self.step_s
+            return
+        # Exactly N_FRAMES: see N_FRAMES. This also covers a link's first
+        # seconds, whose half-filled time windows once read up to 25 sigma.
+        window = [a for t, a in link.frames if t >= now - MAX_SPAN_S]
+        if len(window) < N_FRAMES:
+            link.event = False
+            link.over_run = 0
+            link.since_active += self.step_s
+            return
+        recent = window[-N_FRAMES:]
+        amp = np.vstack(recent)
+        if link.layout is None:
+            try:
+                link.layout = cp.detect_layout(amp)
+            except cp.LayoutError as exc:
+                link.layout_error = str(exc)
+                return
+        data = cp.hampel_filter(cp.remove_null_pilot(amp, link.layout))[0]
+        link.rank = float(cf.effective_rank(data))
+        _, link.z, _ = link.detector.update(link.rank, self.step_s)
+        if link.cal:
+            link.level = abs(link.rank - link.cal["median"]) / link.cal["spread"]
+            over = link.level >= link.cal["threshold"]
+        else:
+            # either direction: the sign of the change differs between links
+            over = link.ready() and abs(link.z) >= link.detector.enter_z
+        link.over_run = link.over_run + 1 if over else 0
+        link.event = link.over_run >= ACTIVE_RUN
+        link.since_active = 0.0 if link.event else link.since_active + self.step_s
+
+    def _radar_fresh(self, now: float) -> dict | None:
+        if self.radar and now - self.radar["t"] <= RADAR_STALE_S:
+            return self.radar
+        return None
+
+    def radar_motion(self, now: float) -> tuple:
+        """(moving, distance std) from the last RADAR_MOVE_S of readings."""
+        d = [dist for t, present, dist in self.radar_track if present and t >= now - RADAR_MOVE_S]
+        if len(d) < 10 or not self._radar_fresh(now):
+            return False, None
+        std = float(np.std(d))
+        changes = sum(1 for a, b in zip(d, d[1:]) if a != b)
+        return std >= RADAR_MOVE_STD and changes >= RADAR_MIN_CHANGES, std
+
+    def radar_present(self, now: float) -> bool:
+        """Present now, or within RADAR_KEEP_S of the last sighting."""
+        return bool(self._radar_fresh(now)) and now - self.radar_last_seen <= RADAR_KEEP_S
+
+    def step(self, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        for link in self.links.values():
+            self._update_link(link, now)
+
+        live = [l for l in self.links.values() if now - l.last_t <= STALE_S]
+        warm = [l for l in live if l.ready()]
+        radar = self._radar_fresh(now)
+        radar_present = self.radar_present(now)
+        radar_moving, _ = self.radar_motion(now)
+        moving = [l for l in warm if l.since_active <= MOVING_HOLD_S]
+        held = [l for l in warm if l.since_active <= HOLD_S]
+        self.radar_since_motion = 0.0 if radar_moving else self.radar_since_motion + self.step_s
+
+        # Motion is located by link, i.e. by the pair of nodes it runs
+        # between. That is a zone, not a position, and never a head count.
+        zones = sorted({self.zone(l) for l in moving})
+
+        if moving or radar_moving:
+            state = "MOVING"
+            source = ("CSI+RADAR" if moving and radar_present else "CSI" if moving else "RADAR")
+            if moving:
+                top = max(moving, key=lambda l: l.score)
+                detail = f"motion between {self.zone(top)}"
+            else:
+                detail = (f"radar target moving at ~{radar['reading'].distance / 100:.1f} m; "
+                          "no link disturbed")
+        elif radar_present:
+            state, source = "STILL PRESENCE", "RADAR"
+            lost = now - self.radar_last_seen
+            detail = ("radar target, no motion on any link" if radar["reading"].present else
+                      f"radar lost the target {lost:.0f} s ago; holding presence for "
+                      f"{RADAR_KEEP_S:.0f} s (still people fade in and out)")
+        elif held:
+            last = min(l.since_active for l in held)
+            state, source = "RECENT MOTION", "CSI"
+            detail = f"last motion {last:.0f} s ago, clears at {HOLD_S:.0f} s"
+        elif live and not warm:
+            # Without a baseline, "empty" would be a guess. The radar branch
+            # above still reports a still occupant during warm-up.
+            state, source, detail = "WARMING UP", "CSI", "building the 45 s baseline"
+        elif radar:
+            # Only the radar can vouch for "empty": CSI cannot see a still
+            # person, so "no motion" alone says nothing about occupancy.
+            state, source = "EMPTY", "CSI+RADAR" if live else "RADAR"
+            detail = "no motion, radar sees no target"
+        elif live:
+            state, source = "NO MOTION", "CSI"
+            detail = ("occupancy unknown: CSI cannot see still people, and "
+                      + ("the radar has gone silent" if self.radar else "no radar reaches this laptop"))
+        else:
+            state, source, detail = "NO SIGNAL", "-", "no mesh rows or radar"
+
+        if state != self.activity["state"]:
+            self.events.appendleft({"t": now, "state": state, "source": source})
+            self.activity["since"] = now
+        self.activity.update(state=state, source=source, detail=detail, zones=zones)
+
+    def zone(self, link: Link) -> str:
+        a, b = sorted((self.label(link.rx), self.label(link.tx)))
+        return f"{a} <-> {b}"
+
+    # -- output ------------------------------------------------------------
+
+    def ordered_nodes(self) -> list:
+        return sorted(self.nodes)
+
+    def label(self, mac: str) -> str:
+        order = self.ordered_nodes()
+        return f"ESP-{order.index(mac) + 1:02d}" if mac in order else mac
+
+    def snapshot(self, now: float | None = None) -> dict:
+        now = time.time() if now is None else now
+        radar = self._radar_fresh(now)
+        radar_node = self.radar["node"] if self.radar else None
+
+        nodes = []
+        for i, mac in enumerate(self.ordered_nodes()):
+            info = self.nodes[mac]
+            receiving = now - info["last_rx"] <= STALE_S       # its CSI rows reach us
+            usb = receiving or now - info["last_usb"] <= USB_STALE_S
+            heard = now - info["last_tx"] <= STALE_S           # a peer hears it
+            status = ("live" if usb and heard else "rx-only" if usb
+                      else "tx-only" if heard else "offline")
+            nodes.append({"id": f"ESP-{i + 1:02d}", "mac": mac, "index": i,
+                          "port": info["port"], "status": status,
+                          # plugged in and transmitting, but hears no peer: one
+                          # direction of its link is down
+                          "receiving": receiving,
+                          "radar": mac == radar_node})
+
+        links = []
+        for (rx, tx), l in sorted(self.links.items()):
+            span = [t for t, _ in l.frames if t >= now - RATE_SPAN_S]
+            live = now - l.last_t <= STALE_S
+            links.append({
+                "rx": rx, "tx": tx, "rx_id": self.label(rx), "tx_id": self.label(tx),
+                "live": live,
+                "rate": round(len(span) / RATE_SPAN_S, 1) if live else 0.0,
+                "rssi": round(float(np.mean(l.rssi)), 1) if l.rssi else None,
+                "rank": None if l.rank is None else round(l.rank, 3),
+                "z": round(l.z, 2),
+                "calibrated": l.cal is not None,
+                "level": None if l.level is None else round(l.level, 2),
+                "threshold": l.cal["threshold"] if l.cal else l.detector.enter_z,
+                # one scale for the page: 3.0 = this link's activity threshold
+                "score": round(l.score, 2),
+                # 0 at baseline, 0.5 at the threshold, 1 at twice it
+                "disturbance": round(min(l.score / pev.ENTER_Z, 2.0) / 2.0, 3) if live else 0.0,
+                "event": bool(l.event) and live,
+                # a calibrated link needs no 45 s warm-up
+                "warm": 1.0 if l.cal else round(min(len(l.detector.long) / l.detector.n_long, 1.0), 3),
+                "since_motion_s": (None if l.since_active == float("inf")
+                                   else round(l.since_active, 1)),
+                "layout_error": l.layout_error,
+            })
+
+        radar_out = None
+        if radar:
+            r = radar["reading"]
+            moving, spread = self.radar_motion(now)
+            radar_out = {"node": radar_node, "node_id": self.label(radar_node) if radar_node else None,
+                         "present": r.present, "distance_raw": r.distance,
+                         "moving": moving,
+                         "distance_std": None if spread is None else round(spread, 2),
+                         "move_threshold": RADAR_MOVE_STD,
+                         "energy": list(r.energy), "age_s": round(now - radar["t"], 2)}
+
+        calibration = None
+        if self.profile:
+            age = None
+            try:
+                import datetime as _dt
+                age = (now - _dt.datetime.fromisoformat(self.profile["created"]).timestamp()) / 60
+            except (KeyError, ValueError):
+                pass
+            calibration = {
+                "created": self.profile.get("created"),
+                "recording": self.profile.get("recording"),
+                "age_min": None if age is None else round(age, 1),
+                "stale": age is not None and age > STALE_CAL_MIN,
+                "links": len(self.profile.get("links", {})),
+                "applied": sum(1 for l in self.links.values() if l.cal),
+                "mismatch": self.cal_mismatch,
+            }
+        channels = collections.Counter(l.channel for l in self.links.values()
+                                       if l.channel is not None and now - l.last_t <= STALE_S)
+
+        since = self.activity["since"]
+        return {
+            "mode": self.mode,
+            "t": now,
+            "uptime_s": round(now - self.started, 1) if self.started else 0.0,
+            "expected_nodes": self.expected_nodes,
+            "nodes": nodes,
+            "links": links,
+            "radar": radar_out,
+            # "never": no radar line has arrived this session; "lost": it was
+            # reporting and went quiet (board reset, relay out of range)
+            "radar_status": "live" if radar else ("lost" if self.radar else "never"),
+            "calibration": calibration,
+            "channel": channels.most_common(1)[0][0] if channels else None,
+            "activity": {**{k: v for k, v in self.activity.items() if k != "since"},
+                         "for_s": round(now - since, 1) if since else 0.0,
+                         # Deliberately never a number. One SISO link measures how
+                         # much motion there is, not how many bodies (two people
+                         # standing still read 0.46, one sitting 0.94: DATA.md 3),
+                         # and this radar reports a single target.
+                         "people": None,
+                         "people_note": "not countable: one link plus a single-target radar"},
+            "events": [{"ago_s": round(now - e["t"], 1), "state": e["state"],
+                        "source": e["source"]} for e in self.events],
+            "rejected_rows": self.rejected,
+        }

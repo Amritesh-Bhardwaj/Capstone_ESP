@@ -1,0 +1,230 @@
+#!/usr/bin/env python
+"""Tactical-map dashboard for the ESP-NOW mesh (+ mmWave radar).
+
+Live, one port per board that is plugged into this machine:
+
+    csi_env/bin/python har/dashboard/mesh_server.py \
+        --ports /dev/cu.usbserial-A /dev/cu.usbserial-B /dev/cu.usbserial-C
+
+No hardware -- synthetic serial lines through the same engine, labelled
+SIMULATED on the page:
+
+    csi_env/bin/python har/dashboard/mesh_server.py --demo
+
+Then open http://127.0.0.1:8002. Live sessions append one JSON object per step
+to ``logs/<timestamp>-mesh-session.jsonl``; demo sessions are not logged.
+
+A board on a power bank still transmits, so the links *into* plugged-in boards
+from it appear, but its own receptions never reach this machine. The page shows
+such a node as TX-ONLY.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import datetime as dt
+import json
+import pathlib
+import sys
+import threading
+import time
+
+# Module scope on purpose: with ``from __future__ import annotations`` FastAPI
+# resolves the ``socket: WebSocket`` annotation from module globals, and an
+# import inside a function turns every WebSocket handshake into HTTP 403
+# (see rank_server.build_app).
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+
+from mesh_engine import MeshEngine, STEP_S  # noqa: E402
+from mesh_sim import MeshSim  # noqa: E402
+
+LOGDIR = HERE.parent.parent.parent / "logs"
+MESH_BAUD = 460800
+ALLOWED_NODES = (2, 3)   # the page asks for this on entry
+PROFILE = HERE.parent / "rooms" / "mesh" / "profile.json"
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(description="Tactical-map dashboard for the CSI mesh.")
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--ports", nargs="+", help="serial port of each plugged-in board")
+    src.add_argument("--demo", action="store_true", help="simulated mesh, no hardware")
+    ap.add_argument("--nodes", type=int, default=3, choices=ALLOWED_NODES,
+                    help="boards in the mesh until the page asks (default 3)")
+    ap.add_argument("--baud", type=int, default=MESH_BAUD)
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="0.0.0.0 exposes an unauthenticated stream to the network")
+    ap.add_argument("--http-port", type=int, default=8002)
+    ap.add_argument("--no-log", action="store_true")
+    ap.add_argument("--profile", default=str(PROFILE),
+                    help="link calibration from mesh_calibrate.py (live mode only)")
+    return ap.parse_args(argv)
+
+
+class Runner:
+    """Owns the engine, its lock, the input threads and the session log."""
+
+    def __init__(self, engine: MeshEngine, log_path: pathlib.Path | None):
+        self.engine = engine
+        self.lock = threading.Lock()
+        self.running = True
+        self.port_status: dict = {}
+        self.sim: MeshSim | None = None
+        self.sim_start = time.time()
+        self.log = log_path.open("a") if log_path else None
+        self.log_path = log_path
+
+    def feed(self, line: str, port: str, now: float | None = None) -> None:
+        with self.lock:
+            self.engine.feed_line(line, port, now)
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            snap = self.engine.snapshot()
+        snap["ports"] = dict(self.port_status)
+        return snap
+
+    def step_loop(self) -> None:
+        while self.running:
+            started = time.time()
+            with self.lock:
+                self.engine.step(started)
+                snap = self.engine.snapshot(started) if self.log else None
+            if snap is not None:
+                snap["wall_time"] = dt.datetime.now().isoformat(timespec="milliseconds")
+                snap.pop("events", None)
+                self.log.write(json.dumps(snap) + "\n")
+                self.log.flush()
+            time.sleep(max(STEP_S - (time.time() - started), 0.0))
+
+    def serial_loop(self, port: str, baud: int) -> None:
+        import serial  # pyserial
+
+        while self.running:
+            try:
+                with serial.Serial(port, baud, timeout=0.5) as ser:
+                    self.port_status[port] = "open"
+                    while self.running:
+                        raw = ser.readline()
+                        if raw:
+                            self.feed(raw.decode("ascii", errors="replace").strip(), port)
+            except (serial.SerialException, OSError) as exc:
+                # Unplugged or busy: keep the dashboard up and retry.
+                self.port_status[port] = f"error: {exc}"
+                time.sleep(2.0)
+
+    def set_nodes(self, n: int) -> None:
+        """The page's "how many ESPs?" answer.
+
+        Live: only changes how many slots and links the page expects; the
+        nodes shown are still whatever actually reports in. Demo: restarts the
+        simulation with n boards, since the simulated room *is* the setup.
+        """
+        with self.lock:
+            if self.engine.mode == "demo":
+                self.engine = MeshEngine(expected_nodes=n, mode="demo")
+                self.sim = MeshSim(n_nodes=n)
+                self.sim_start = time.time()
+            else:
+                self.engine.expected_nodes = n
+
+    def demo_loop(self) -> None:
+        while self.running:
+            # generate and feed under one lock, so a node-count change can
+            # never feed the old simulation's lines into the new engine
+            with self.lock:
+                start = self.sim_start
+                for node, line, t in self.sim.lines_until(time.time() - start):
+                    self.engine.feed_line(line, f"sim{node}", start + t)
+            time.sleep(0.02)
+
+    def close(self) -> None:
+        self.running = False
+        if self.log:
+            self.log.close()
+
+
+def build_app(runner: Runner) -> FastAPI:
+    app = FastAPI(title="CSI mesh - tactical map")
+    page = HERE / "static" / "mesh.html"
+
+    @app.get("/")
+    async def index():
+        return FileResponse(page)
+
+    @app.get("/api/state")
+    async def state():
+        return JSONResponse(runner.snapshot())
+
+    @app.post("/api/nodes")
+    async def set_nodes(body: dict):
+        n = body.get("nodes")
+        if type(n) is not int or n not in ALLOWED_NODES:   # bool is an int subclass
+            return JSONResponse({"error": f"nodes must be one of {list(ALLOWED_NODES)}"},
+                                status_code=400)
+        runner.set_nodes(n)
+        return JSONResponse({"nodes": n, "mode": runner.engine.mode})
+
+    @app.websocket("/ws")
+    async def stream(socket: WebSocket):
+        await socket.accept()
+        try:
+            while True:
+                await socket.send_json({"type": "state", **runner.snapshot()})
+                await asyncio.sleep(STEP_S)
+        except (WebSocketDisconnect, RuntimeError):
+            return
+
+    return app
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    mode = "demo" if args.demo else "live"
+    profile = None
+    if mode == "live" and pathlib.Path(args.profile).exists():
+        profile = json.loads(pathlib.Path(args.profile).read_text())
+        print(f"calibration: {args.profile} ({len(profile.get('links', {}))} links, "
+              f"made {profile.get('created')})", flush=True)
+    elif mode == "live":
+        print("no calibration: links use the 45 s change detector until "
+              "mesh_calibrate.py is run on an empty-room recording", flush=True)
+    engine = MeshEngine(expected_nodes=args.nodes, mode=mode, profile=profile)
+
+    log_path = None
+    if mode == "live" and not args.no_log:
+        LOGDIR.mkdir(exist_ok=True)
+        stamp = dt.datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
+        log_path = LOGDIR / f"{stamp}-mesh-session.jsonl"
+    runner = Runner(engine, log_path)
+
+    if args.demo:
+        runner.sim = MeshSim(n_nodes=args.nodes)
+        threading.Thread(target=runner.demo_loop, daemon=True).start()
+    else:
+        for port in args.ports:
+            runner.port_status[port] = "opening"
+            threading.Thread(target=runner.serial_loop, args=(port, args.baud),
+                             daemon=True).start()
+    threading.Thread(target=runner.step_loop, daemon=True).start()
+
+    import uvicorn
+
+    print(f"\nmesh dashboard ({mode}) on http://{args.host}:{args.http_port}   (Ctrl-C to stop)",
+          flush=True)
+    if log_path:
+        print(f"logging to {log_path}", flush=True)
+    try:
+        uvicorn.run(build_app(runner), host=args.host, port=args.http_port, log_level="warning")
+    finally:
+        runner.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

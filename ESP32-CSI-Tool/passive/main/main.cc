@@ -15,6 +15,7 @@
 #include "../../_components/csi_component.h"
 #include "../../_components/time_component.h"
 #include "../../_components/input_component.h"
+#include "../../_components/mmwave_component.h"
 
 #ifdef CONFIG_WIFI_CHANNEL
 #define WIFI_CHANNEL CONFIG_WIFI_CHANNEL
@@ -88,5 +89,6 @@ extern "C" void app_main(void) {
     sd_init();
     passive_init();
     csi_init((char *) "PASSIVE");
+    mmwave_init();
     input_loop();
 }

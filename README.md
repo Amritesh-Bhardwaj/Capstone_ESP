@@ -8,6 +8,26 @@ does not count people.** That is a measured result, not a work-in-progress
 caveat — see [Findings](#findings). Everything here is scoped to what the
 hardware demonstrably supports.
 
+## New: ESP-NOW mesh + mmWave radar (2026-12-01)
+
+The project now runs on **its own mesh**: ESP32 boards broadcast ESP-NOW to each
+other on channel 13 (no router), and an mmWave radar (Waveshare HMMD, S3KM1110)
+on one node covers still people. A 3D tactical-map dashboard shows each sensor,
+the fused verdict and the measured findings.
+
+```bash
+cd ESP32-CSI-Tool
+./mesh/flash.sh esp32 /dev/cu.usbserial-XXXX          # each board (or esp32c3)
+csi_env/bin/python har/mesh_record.py --label empty --lead-in 30 --duration 150 --ports <ports...>
+csi_env/bin/python har/mesh_calibrate.py har/recordings/mesh/*_empty.lines
+csi_env/bin/python har/dashboard/mesh_server.py --ports <ports...>   # http://127.0.0.1:8002
+csi_env/bin/python har/dashboard/mesh_server.py --demo                # no hardware
+```
+
+Measured on two nodes: Wi-Fi tells walking from sitting with AUC 0.999 after an
+empty-room calibration with 0% false activity; still people rely on the radar
+being aimed at them. Next steps and hardware ideas: [`docs/ROADMAP.md`](docs/ROADMAP.md).
+
 ---
 
 ## Quick start
