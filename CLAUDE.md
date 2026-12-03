@@ -14,8 +14,13 @@ Context for any Claude (or person) picking up this repo. Read this first, then
 - Run every command from `ESP32-CSI-Tool/` unless stated otherwise.
 - Stop the live dashboard before flashing or recording: it holds the serial port
   (flash fails with `StopIteration`).
-- Keep the tactical-map look of `mesh.html` (3D terrain, towers, arcs, person
-  figure). Extend it, don't replace it.
+- `mesh.html` is a **room view**, not a landscape: a flat floor with a fine grid,
+  a thin wall outline around the boards, towers, link arcs, the radar ring and
+  the person figure. Everything drawn on the map must carry data. Do not bring
+  back decorative scenery (the procedural mountain range, cloud sea, glowing rim
+  ring and dotted "starfield" were removed on 2026-12-04 for that reason).
+  The HUD hides engineering readouts (MACs, dBm, link sigma, radar gates) behind
+  the **Details** button; keep the default view free of them.
 
 ## What the project is
 
@@ -71,13 +76,13 @@ Two generations live in the repo:
 | File | Role |
 |---|---|
 | `mesh_engine.py` | Live state: nodes, directed links, radar, activity. Per link: last 64 CSI frames → drop null/pilot bins → Hampel → `effective_rank`. Calibrated: active while `|rank − empty median| / spread ≥ threshold`. Uncalibrated: 6 s vs 45 s contrast, catches motion onset only. |
-| `dashboard/mesh_server.py` | FastAPI server. `--ports <port...>` (live), `--demo` (simulated), `--nodes 2\|3`, `--http-port` (default 8002), `--profile`. Routes: `GET /`, `GET /api/state`, `POST /api/nodes`, `WS /ws`. Logs to `logs/`. |
-| `dashboard/static/mesh.html` | Single-file Three.js dashboard: shader terrain with grid floor, clouds, towers per board, link arcs, person figure, fusion table, findings. Board positions come from distances saved in localStorage (`mesh.layout.v3`, editable via **Change** in the Nodes panel). The radar board is the apex, drawn behind the other two. |
+| `dashboard/mesh_server.py` | FastAPI server. `--ports <port...>` (live), `--demo` (simulated), `--nodes 2\|3`, `--http-port` (default 8002), `--profile`, `--reset-after` (seconds of silence before it resets a USB board via RTS; default 6, 0 = never). Routes: `GET /`, `GET /api/state`, `POST /api/nodes`, `WS /ws`. Logs to `logs/`. |
+| `dashboard/static/mesh.html` | Single-file Three.js dashboard: flat room floor (grid inside a wall outline sized from the board layout; disturbed links glow and rise along their path), towers per board, link arcs, radar ring, person figure. HUD: room status with People (`0` / `1+`, or the engine's count once it has one) and time in state, sensors, links, nodes, a Details toggle, Info and Findings. Board positions come from distances saved in localStorage (`mesh.layout.v3`, editable via **Change** in the Nodes panel). The radar board is the apex, drawn behind the other two. |
 | `mmwave.py` | Decodes S3KM1110 report frames (`F4 F3 F2 F1 … F8 F7 F6 F5`). Distance is raw units; not tape-verified. |
 | `mesh_record.py` | Records raw serial lines with a human-stated label → `har/recordings/mesh/<ts>_<label>.lines` (not tracked in git). |
 | `mesh_calibrate.py` | Empty-room recording(s) → `har/rooms/mesh/profile.json` (tracked). `--check <second empty>` is the null control. |
 | `mesh_sim.py`, `mesh_check.py` | Simulator for `--demo`; quick link-health check. |
-| `test_mesh_engine.py`, `test_mmwave.py` | Tests (21 + 5). |
+| `test_mesh_engine.py`, `test_mmwave.py` | Tests (29 + 5). |
 
 ## Current hardware (as of 2026-12-04)
 
@@ -153,10 +158,12 @@ csi_env/bin/python har/mesh_record.py --label empty --duration 90 --ports <ports
 csi_env/bin/python har/mesh_calibrate.py har/recordings/mesh/<ts1>_empty.lines --check har/recordings/mesh/<ts2>_empty.lines
 ```
 
-**The committed `profile.json` is stale.** It was recorded on 2026-12-02 with
-the C3 as the receiver. Its link keys don't match the current
-radar-board-on-USB setup, so Wi-Fi motion runs uncalibrated (onset-only, 45 s
-warm-up) until someone recalibrates.
+`profile.json` was recalibrated on 2026-12-04 for the three-ESP32 setup
+(radar board on USB). Besides each link's empty-room baseline it now holds a
+**radar baseline**: presence is decided from the radar's per-gate energy (90th
+percentile over 6 s) against the empty room, not from the module's own present
+flag, which dropped a seated person for a full minute. Recalibrate after any
+board moves.
 
 ### 4. Tests
 
@@ -178,7 +185,6 @@ csi_env/bin/python har/dashboard/test_rank_dashboard.py
 
 ## Open items
 
-- Recalibrate the mesh profile for the three-ESP32 setup (see step 3).
 - The board distances in the map (1.6 m between side boards, 2.2 m from each
   side board to the radar board) are guesses. Tape-measure them and enter them
   via **Change** in the Nodes panel.
