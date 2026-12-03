@@ -65,6 +65,8 @@ def parse_args(argv=None):
     ap.add_argument("--no-log", action="store_true")
     ap.add_argument("--reset-after", type=float, default=RESET_AFTER_S,
                     help="reset a board that has sent nothing for this many seconds (0 = never)")
+    ap.add_argument("--sleep-zone", default=None, metavar="FROM-TO",
+                    help="metres from the radar where the bed is, e.g. 1.0-2.5 (default: whole range)")
     ap.add_argument("--profile", default=str(PROFILE),
                     help="link calibration from mesh_calibrate.py (live mode only)")
     return ap.parse_args(argv)
@@ -288,6 +290,19 @@ def build_app(runner: Runner) -> FastAPI:
         return JSONResponse(snap if snap is not None else {"error": "no logged data at that time"},
                             status_code=200 if snap is not None else 404)
 
+    @app.post("/api/sleep_zone")
+    async def set_sleep_zone(body: dict):
+        z = body.get("zone_m")
+        if z is not None:
+            ok = (isinstance(z, list) and len(z) == 2 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in z)
+                  and 0 <= z[0] < z[1] <= 12)
+            if not ok:
+                return JSONResponse({"error": "zone_m must be [from, to] in metres, 0 <= from < to <= 12, or null"},
+                                    status_code=400)
+        with runner.lock:
+            runner.engine.set_sleep_zone(tuple(z) if z else None)
+        return JSONResponse({"zone_m": z})
+
     @app.post("/api/nodes")
     async def set_nodes(body: dict):
         n = body.get("nodes")
@@ -330,6 +345,9 @@ def main(argv=None) -> int:
         log_path = LOGDIR / f"{stamp}-mesh-session.jsonl"
     runner = Runner(engine, log_path)
     runner.reset_after = args.reset_after
+    if args.sleep_zone:
+        lo, hi = (float(x) for x in args.sleep_zone.split("-"))
+        engine.set_sleep_zone((lo, hi))
     if mode == "live" and LOGDIR.exists():
         n = runner.load_history(LOGDIR)
         print(f"history: indexed {n} logged steps from the last 24 h", flush=True)

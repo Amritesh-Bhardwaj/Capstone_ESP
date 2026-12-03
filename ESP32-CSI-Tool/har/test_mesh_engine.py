@@ -529,6 +529,26 @@ def test_history_segments_and_replay_from_the_session_log():
     assert runner.snapshot_at(999.0) is None
 
 
+
+def test_sleep_zone_presence_uses_zone_energy_not_the_walkers_distance():
+    """Live test 2026-12-04: one person still in the bed zone, one walking further
+    away. The module reports the walker's distance; the zone must still see the
+    still person (it read AWAY 53% of a minute when zone presence used it)."""
+    def run(zone):
+        eng = MeshEngine(expected_nodes=2, profile={"frames": 64, "links": {}, "radar": RADAR_CAL})
+        eng.set_sleep_zone(zone)
+        t = 0.0
+        for i in range(120):
+            t += 0.1
+            e = list(SEATED_E); e[7] = 200          # walker's echo at ~5 m
+            eng.feed_line(f"MMWAVE,{int(t*1e6)},{_radar_frame_energy(e, present=1, dist=500)}", "p", now=t)
+            if i % 5 == 4:
+                eng.step(now=t)
+        return eng.snapshot(now=t)["sleep"]["label"]
+    assert run((2.1, 3.5)) == "RESTING"     # gates 3-4: the still person
+    assert run((9.0, 10.0)) == "AWAY"       # nobody's energy out there
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

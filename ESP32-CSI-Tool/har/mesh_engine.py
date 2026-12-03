@@ -44,6 +44,7 @@ import count_features as cf
 import csi_pipeline as cp
 import mmwave
 import presence_events as pev
+import sleep_rule
 
 STEP_S = 0.5           # detector cadence; the validated defaults assumed 0.5 s
 WINDOW_S = 4.0         # rank window, as in the counting path
@@ -163,6 +164,9 @@ class MeshEngine:
         self.radar_local_t = float("-inf")      # last report printed by the radar node itself
         self.radar_energy: collections.deque = collections.deque()  # (t, energy per gate)
         self.radar_cal: dict | None = (profile or {}).get("radar")
+        # rest / sleep labels for a zone of the room (sleep_rule.py); needs the
+        # radar's empty-room baseline
+        self.sleep = sleep_rule.SleepTracker(self.radar_cal["median"]) if self.radar_cal else None
         self.radar_score: float | None = None   # calibrated presence score, if calibrated
         self.radar_run = 0                      # consecutive steps past the radar threshold
         self.radar_last_distance = 0            # last distance the module reported with a target
@@ -256,6 +260,8 @@ class MeshEngine:
                 if reading.source is None or now - self.radar_local_t > 1.0:
                     self.radar_track.append((now, reading.present, reading.distance))
                     self.radar_energy.append((now, reading.energy))
+                    if self.sleep is not None:
+                        self.sleep.add(now, reading.energy)
                 while self.radar_energy and self.radar_energy[0][0] < now - RADAR_WIN_S:
                     self.radar_energy.popleft()
                 while self.radar_track and self.radar_track[0][0] < now - RADAR_MOVE_S:
@@ -328,6 +334,29 @@ class MeshEngine:
         """Present now, or within RADAR_KEEP_S of the last sighting."""
         return bool(self._radar_fresh(now)) and now - self.radar_last_seen <= RADAR_KEEP_S
 
+    def set_sleep_zone(self, zone_m: tuple | None) -> None:
+        if self.sleep is not None:
+            self.sleep.set_zone(zone_m)
+
+    def zone_present(self, now: float, radar_present: bool) -> bool:
+        """Someone in the sleep zone. With a zone set, decided from the energy in
+        the zone's own gates against the empty room (same test as room presence,
+        restricted to those gates). Not from the module's single reported
+        distance: that follows the strongest target, so a person walking
+        elsewhere made a still sleeper in the zone vanish (live test 2026-12-04)."""
+        if not radar_present or self.sleep is None:
+            return False
+        if self.sleep.zone_m is None:
+            return True
+        cal = self.radar_cal
+        e = [en for t, en in self.radar_energy if t >= now - RADAR_WIN_S]
+        if len(e) < RADAR_WIN_MIN:
+            return False
+        p = np.percentile(np.asarray(e, float), RADAR_PCTL, axis=0)
+        g = self.sleep.gates
+        z = (p[g] - np.asarray(cal["median"], float)[g]) / np.asarray(cal["mad"], float)[g]
+        return bool(np.max(z) >= cal["threshold"])
+
     def step(self, now: float | None = None) -> None:
         now = time.time() if now is None else now
         for link in self.links.values():
@@ -343,6 +372,8 @@ class MeshEngine:
             self.radar_last_seen = now
         radar_present = self.radar_present(now)
         radar_moving, _ = self.radar_motion(now)
+        if self.sleep is not None:
+            self.sleep.step(now, self.zone_present(now, radar_present))
         moving = [l for l in warm if l.since_active <= MOVING_HOLD_S]
         # The 45 s "recent motion" hold stands in for a sensor that sees still
         # people. A calibrated radar is that sensor (seated: 100% / 96%), so
@@ -519,6 +550,8 @@ class MeshEngine:
             # "never": no radar line has arrived this session; "lost": it was
             # reporting and went quiet (board reset, relay out of range)
             "radar_status": "live" if radar else ("lost" if self.radar else "never"),
+            "sleep": (self.sleep.state(now, self.zone_present(now, self.radar_present(now)))
+                      if self.sleep is not None else None),
             "calibration": calibration,
             "channel": channels.most_common(1)[0][0] if channels else None,
             "activity": {**{k: v for k, v in self.activity.items() if k != "since"},

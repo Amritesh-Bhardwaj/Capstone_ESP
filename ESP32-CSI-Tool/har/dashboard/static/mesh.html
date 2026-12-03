@@ -144,6 +144,10 @@
   #scrub::-moz-range-thumb { width: 3px; height: 38px; background: #f1f5f9; border: 0; border-radius: 2px; }
   .legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin: 0 4px 0 10px; vertical-align: -1px; }
   #kpis { padding: 14px 16px; }
+  #rest { padding: 14px 16px; }
+  #rest-label { font-size: 22px; font-weight: 700; letter-spacing: 0.01em; margin-top: 8px; }
+  #rest-line { font-size: 12.5px; color: var(--text); margin-top: 4px; }
+  #rest-note { font-size: 11px; color: var(--dim); margin-top: 6px; line-height: 1.4; }
   .kgrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
   .kgrid .v { display: block; font-family: var(--mono); font-size: 20px; font-weight: 600; color: #f1f5f9; }
   .kgrid .h { display: block; font-size: 11px; color: var(--dim); margin-top: 2px; }
@@ -276,6 +280,15 @@
       <div><span class="v" id="k-ev">—</span><span class="h">motion events</span></div>
       <div><span class="v" id="k-last">—</span><span class="h">since motion</span></div>
     </div>
+  </div>
+
+  <div id="rest" class="panel">
+    <div class="row"><span class="label">Rest · <span id="rest-zone">whole room</span>
+      <button id="rest-zone-btn" class="mini" title="Where the bed is, in metres from the radar">Zone</button></span>
+      <span class="label">radar</span></div>
+    <div id="rest-label">—</div>
+    <div id="rest-line"></div>
+    <div id="rest-note">Reads the zone, not a person: with several people in it, one moving reads as awake. Lying still awake looks like sleep.</div>
   </div>
 
   <div id="sensors" class="panel">
@@ -1678,9 +1691,56 @@ function fmtDur(sec) {
 }
 
 const TX_HZ = 40;   // firmware CONFIG_MESH_TX_HZ
+
+// ---- rest / sleep (sleep_rule.py): a zone reading from radar movement
+const REST_COLOR = { "LIKELY ASLEEP": "#8b7cf6", "RESTLESS": "#c084fc", "RESTING": "var(--cyan)",
+  "AWAKE": "var(--hot)", "AWAY": "var(--grey)" };
+const REST_TEXT = { "LIKELY ASLEEP": "Likely asleep", "RESTLESS": "Restless sleep", "RESTING": "Resting, still",
+  "AWAKE": "Awake, moving", "AWAY": "No one in the zone" };
+const SLEEP_ZONE_KEY = "mesh.sleepZone";
+let sleepZone = null;
+try { sleepZone = JSON.parse(localStorage.getItem(SLEEP_ZONE_KEY)); } catch { sleepZone = null; }
+function sendSleepZone() {
+  return fetch("/api/sleep_zone", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ zone_m: sleepZone }) }).catch(() => {});
+}
+$("rest-zone-btn").addEventListener("click", () => {
+  const cur = sleepZone ? `${sleepZone[0]}-${sleepZone[1]}` : "";
+  const v = prompt("Where is the bed, in metres from the radar board? e.g. 1.0-2.5\nLeave empty for the whole room.", cur);
+  if (v === null) return;
+  const m = v.trim().match(/^(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)$/);
+  if (v.trim() && !(m && Number(m[1]) < Number(m[2]))) { alert("Use the form 1.0-2.5 (from-to, in metres)."); return; }
+  sleepZone = v.trim() ? [Number(m[1]), Number(m[2])] : null;
+  try { localStorage.setItem(SLEEP_ZONE_KEY, JSON.stringify(sleepZone)); } catch { /* private mode */ }
+  sendSleepZone();
+});
+function renderRest(s) {
+  const sl = s.sleep, lab = $("rest-label"), line = $("rest-line");
+  const z = sl && sl.zone_m;
+  $("rest-zone").textContent = z ? `bed ${z[0]}–${z[1]} m` : "whole room";
+  if (!sl || !sl.label) {
+    lab.textContent = "—"; lab.style.color = "var(--grey)";
+    line.textContent = sl ? "Needs the radar calibration" : "No radar calibration loaded";
+    return;
+  }
+  lab.textContent = REST_TEXT[sl.label] || sl.label;
+  lab.style.color = REST_COLOR[sl.label] || "var(--text)";
+  const mv = `${sl.movements_10min} movement${sl.movements_10min === 1 ? "" : "s"} in 10 min`;
+  if (sl.asleep_s != null) {
+    const since = new Date((s.t - sl.asleep_s) * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    line.textContent = `for ${fmtDur(sl.asleep_s)} (since ${since}) · ${mv}`;
+  } else if (sl.label === "RESTING") {
+    line.textContent = `still for ${fmtDur(sl.still_s)} · reads as asleep after ${Math.round(sl.asleep_after_s / 60)} min`;
+  } else if (sl.label === "AWAKE") {
+    line.textContent = mv;
+  } else {
+    line.textContent = "";
+  }
+}
 document.addEventListener("click", e => { const td = e.target.closest("td.zone"); if (td) renameZone(td.dataset.zone); });
 
 function renderHud(s) {
+  renderRest(s);
   const mode = $("mode");
   const demo = s.mode === "demo";
   const badge = replay ? ["REPLAY", "var(--amber)"] : demo ? ["SIMULATED", "var(--amber)"] : ["LIVE", "var(--green)"];
@@ -1840,6 +1900,7 @@ function connect() {
     // A restarted server forgets the answer to "how many ESPs?" and falls
     // back to its default; a page that stayed open would then show 3 nodes /
     // 6 links for a 2-node setup. Re-send the choice on every (re)connect.
+    if (sleepZone) sendSleepZone();
     if (chosenNodes) {
       fetch("/api/nodes", { method: "POST", headers: { "Content-Type": "application/json" },
                             body: JSON.stringify({ nodes: chosenNodes }) }).catch(() => {});
