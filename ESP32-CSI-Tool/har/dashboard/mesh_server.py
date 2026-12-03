@@ -23,9 +23,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import bisect
 import datetime as dt
 import json
 import pathlib
+import re
 import sys
 import threading
 import time
@@ -84,6 +86,11 @@ def reset_board(ser) -> None:
     ser.rts = False
 
 
+HISTORY_S = 24 * 3600     # how far back the timeline and replay reach
+_T_RE = re.compile(rb'"t": ([0-9.]+)')
+_STATE_RE = re.compile(rb'"activity": \{"state": "([^"]+)"')
+
+
 class Runner:
     """Owns the engine, its lock, the input threads and the session log."""
 
@@ -98,6 +105,12 @@ class Runner:
         self.log_path = log_path
         self.reset_after = RESET_AFTER_S
         self.resets: dict = {}
+        # Time index over the session logs: one entry per logged step, so the
+        # page can draw the activity timeline and replay any past moment.
+        self.idx_t: list = []
+        self.idx_state: list = []
+        self.idx_loc: list = []          # (path, byte offset) of that step's snapshot
+        self.idx_lock = threading.Lock()
 
     def feed(self, line: str, port: str, now: float | None = None) -> None:
         with self.lock:
@@ -119,8 +132,11 @@ class Runner:
             if snap is not None:
                 snap["wall_time"] = dt.datetime.now().isoformat(timespec="milliseconds")
                 snap.pop("events", None)
-                self.log.write(json.dumps(snap) + "\n")
+                line = json.dumps(snap) + "\n"
+                offset = self.log.tell()
+                self.log.write(line)
                 self.log.flush()
+                self._index(snap["t"], snap["activity"]["state"], (self.log_path, offset))
             time.sleep(max(STEP_S - (time.time() - started), 0.0))
 
     def serial_loop(self, port: str, baud: int, opener=None) -> None:
@@ -148,6 +164,76 @@ class Runner:
                 # Unplugged or busy: keep the dashboard up and retry.
                 self.port_status[port] = f"error: {exc}"
                 time.sleep(2.0)
+
+    # -- history ------------------------------------------------------------
+
+    def _index(self, t: float, state: str, loc: tuple) -> None:
+        with self.idx_lock:
+            if self.idx_t and t < self.idx_t[-1]:
+                return                       # out of order (clock step): skip
+            self.idx_t.append(t)
+            self.idx_state.append(state)
+            self.idx_loc.append(loc)
+            cut = bisect.bisect_left(self.idx_t, t - HISTORY_S)
+            if cut > 1000:                   # trim in batches, not every step
+                del self.idx_t[:cut], self.idx_state[:cut], self.idx_loc[:cut]
+
+    def load_history(self, logdir: pathlib.Path, now: float | None = None) -> int:
+        """Index the last HISTORY_S of earlier session logs, so the timeline
+        survives a server restart. Reads offsets and two fields per line, not
+        the whole JSON."""
+        now = time.time() if now is None else now
+        n = 0
+        for path in sorted(logdir.glob("*-mesh-session.jsonl")):
+            if path == self.log_path or path.stat().st_mtime < now - HISTORY_S:
+                continue
+            with path.open("rb") as fh:
+                offset = 0
+                for raw in fh:
+                    mt, ms = _T_RE.search(raw), _STATE_RE.search(raw)
+                    if mt and ms and float(mt.group(1)) >= now - HISTORY_S:
+                        self._index(float(mt.group(1)), ms.group(1).decode(), (path, offset))
+                        n += 1
+                    offset += len(raw)
+        return n
+
+    def history(self, seconds: float, now: float | None = None) -> dict:
+        """State segments [start, end, state] over the last `seconds`."""
+        now = time.time() if now is None else now
+        lo = now - seconds
+        segs: list = []
+        with self.idx_lock:
+            i = max(bisect.bisect_left(self.idx_t, lo) - 1, 0)
+            prev_t = None
+            for t, st in zip(self.idx_t[i:], self.idx_state[i:]):
+                t0 = max(t, lo)
+                # a gap of more than 5 s in the log is time the server was not running
+                if segs and prev_t is not None and t - prev_t > 5.0:
+                    segs[-1][1] = prev_t + 0.5
+                    segs.append([t0, t0, st])
+                elif segs and segs[-1][2] == st:
+                    segs[-1][1] = t
+                else:
+                    if segs:
+                        segs[-1][1] = t0
+                    segs.append([t0, t0, st])
+                prev_t = t
+            if segs and prev_t is not None and now - prev_t < 5.0:
+                segs[-1][1] = now
+        return {"now": now, "from": lo, "segments": [[round(a, 2), round(b, 2), s] for a, b, s in segs if b > a]}
+
+    def snapshot_at(self, t: float) -> dict | None:
+        """The logged snapshot at or just before time t."""
+        with self.idx_lock:
+            i = bisect.bisect_right(self.idx_t, t) - 1
+            if i < 0:
+                return None
+            path, offset = self.idx_loc[i]
+        with open(path, "rb") as fh:
+            fh.seek(offset)
+            snap = json.loads(fh.readline())
+        snap.setdefault("events", [])
+        return snap
 
     def set_nodes(self, n: int) -> None:
         """The page's "how many ESPs?" answer.
@@ -192,6 +278,16 @@ def build_app(runner: Runner) -> FastAPI:
     async def state():
         return JSONResponse(runner.snapshot())
 
+    @app.get("/api/history")
+    async def history(seconds: float = 3600.0):
+        return JSONResponse(runner.history(min(max(seconds, 60.0), HISTORY_S)))
+
+    @app.get("/api/at")
+    async def at(t: float):
+        snap = runner.snapshot_at(t)
+        return JSONResponse(snap if snap is not None else {"error": "no logged data at that time"},
+                            status_code=200 if snap is not None else 404)
+
     @app.post("/api/nodes")
     async def set_nodes(body: dict):
         n = body.get("nodes")
@@ -234,6 +330,9 @@ def main(argv=None) -> int:
         log_path = LOGDIR / f"{stamp}-mesh-session.jsonl"
     runner = Runner(engine, log_path)
     runner.reset_after = args.reset_after
+    if mode == "live" and LOGDIR.exists():
+        n = runner.load_history(LOGDIR)
+        print(f"history: indexed {n} logged steps from the last 24 h", flush=True)
 
     if args.demo:
         runner.sim = MeshSim(n_nodes=args.nodes)

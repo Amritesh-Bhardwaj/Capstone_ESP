@@ -507,6 +507,28 @@ def test_silent_board_is_reset_then_keeps_reading():
     assert fake.dtr is False and fake.rts is False        # left in normal-run state
 
 
+
+def test_history_segments_and_replay_from_the_session_log():
+    import json, tempfile, pathlib
+    import mesh_server
+    tmp = pathlib.Path(tempfile.mkdtemp())
+    log = tmp / "x-mesh-session.jsonl"
+    states = ["EMPTY"] * 4 + ["MOVING"] * 6 + ["STILL PRESENCE"] * 4
+    with log.open("w") as fh:
+        for i, st in enumerate(states):
+            fh.write(json.dumps({"t": 1000.0 + i * 0.5, "activity": {"state": st}, "k": i}) + "\n")
+    import os
+    os.utime(log, (1006.0, 1006.0))
+    runner = mesh_server.Runner(MeshEngine(expected_nodes=3, mode="live"), None)
+    assert runner.load_history(tmp, now=1006.0) == len(states)
+    h = runner.history(60, now=1006.9)
+    assert [s[2] for s in h["segments"]] == ["EMPTY", "MOVING", "STILL PRESENCE"], h
+    assert h["segments"][1][0] == 1002.0 and h["segments"][1][1] == 1005.0
+    snap = runner.snapshot_at(1003.2)                  # replay: the step at or before t
+    assert snap["k"] == 6 and snap["activity"]["state"] == "MOVING"
+    assert runner.snapshot_at(999.0) is None
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

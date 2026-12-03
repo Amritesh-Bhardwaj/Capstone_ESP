@@ -15,7 +15,8 @@ Context for any Claude (or person) picking up this repo. Read this first, then
 - Stop the live dashboard before flashing or recording: it holds the serial port
   (flash fails with `StopIteration`).
 - `mesh.html` is a **room view**, not a landscape: a flat floor with a fine grid,
-  a thin wall outline around the boards, towers, link arcs, the radar ring and
+  a skeleton room around the boards (wireframe walls with studs, a door outline
+  per side wall, metre rulers on the floor), towers, link arcs, the radar ring and
   the person figure. Everything drawn on the map must carry data. Do not bring
   back decorative scenery (the procedural mountain range, cloud sea, glowing rim
   ring and dotted "starfield" were removed on 2026-12-04 for that reason).
@@ -76,13 +77,13 @@ Two generations live in the repo:
 | File | Role |
 |---|---|
 | `mesh_engine.py` | Live state: nodes, directed links, radar, activity. Per link: last 64 CSI frames → drop null/pilot bins → Hampel → `effective_rank`. Calibrated: active while `|rank − empty median| / spread ≥ threshold`. Uncalibrated: 6 s vs 45 s contrast, catches motion onset only. |
-| `dashboard/mesh_server.py` | FastAPI server. `--ports <port...>` (live), `--demo` (simulated), `--nodes 2\|3`, `--http-port` (default 8002), `--profile`, `--reset-after` (seconds of silence before it resets a USB board via RTS; default 6, 0 = never). Routes: `GET /`, `GET /api/state`, `POST /api/nodes`, `WS /ws`. Logs to `logs/`. |
-| `dashboard/static/mesh.html` | Single-file Three.js dashboard: flat room floor (grid inside a wall outline sized from the board layout; disturbed links glow and rise along their path), towers per board, link arcs, radar ring, person figure. HUD: room status with People (`0` / `1+`, or the engine's count once it has one) and time in state, sensors, links, nodes, a Details toggle, Info and Findings. Board positions come from distances saved in localStorage (`mesh.layout.v3`, editable via **Change** in the Nodes panel). The radar board is the apex, drawn behind the other two. |
+| `dashboard/mesh_server.py` | FastAPI server. `--ports <port...>` (live), `--demo` (simulated), `--nodes 2\|3`, `--http-port` (default 8002), `--profile`, `--reset-after` (seconds of silence before it resets a USB board via RTS; default 6, 0 = never). Routes: `GET /`, `GET /api/state`, `GET /api/history?seconds=` (state segments for the timeline), `GET /api/at?t=` (the logged snapshot at a past moment, for replay), `POST /api/nodes`, `WS /ws`. Logs to `logs/`; on start it indexes the last 24 h of session logs so the timeline survives a restart. |
+| `dashboard/static/mesh.html` | Single-file Three.js dashboard: flat room floor (grid inside a wall outline sized from the board layout; disturbed links glow and rise along their path), towers per board, link arcs, radar ring, person figure. Bottom: view modes (Tour / Overview / Top-down / Close-up) and a timeline ribbon (1 h / 24 h) whose scrubber replays any logged moment; left: Activity KPIs (occupied %, motion events, since motion). Links are named zones (click to rename, `mesh.zones` in localStorage) with delivery = rate ÷ 40. HUD: room status with People (`0` / `1+`, or the engine's count once it has one) and time in state, sensors, links, nodes, a Details toggle, Info and Findings. Board positions come from distances saved in localStorage (`mesh.layout.v3`, editable via **Change** in the Nodes panel). The radar board is the apex, drawn behind the other two. |
 | `mmwave.py` | Decodes S3KM1110 report frames (`F4 F3 F2 F1 … F8 F7 F6 F5`). Distance is raw units; not tape-verified. |
 | `mesh_record.py` | Records raw serial lines with a human-stated label → `har/recordings/mesh/<ts>_<label>.lines` (not tracked in git). |
 | `mesh_calibrate.py` | Empty-room recording(s) → `har/rooms/mesh/profile.json` (tracked). `--check <second empty>` is the null control. |
 | `mesh_sim.py`, `mesh_check.py` | Simulator for `--demo`; quick link-health check. |
-| `test_mesh_engine.py`, `test_mmwave.py` | Tests (29 + 5). |
+| `test_mesh_engine.py`, `test_mmwave.py` | Tests (30 + 5). |
 
 ## Current hardware (as of 2026-12-04)
 

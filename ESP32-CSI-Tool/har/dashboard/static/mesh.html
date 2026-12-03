@@ -85,7 +85,7 @@
   .sensor .sees { font-size: 12px; line-height: 1.5; color: var(--dim); margin-top: 4px; }
   .sensor .about, #fusion { display: none; }
   .sensor .sees b { color: #b9c3cf; font-weight: 500; }
-  .sensor canvas { display: block; width: 100%; height: 56px; margin-top: 10px; }
+  .sensor canvas { display: block; width: 100%; height: 78px; margin-top: 10px; }
   .axis { display: flex; justify-content: space-between; font-size: 10px; color: #5b6573; margin-top: 3px; }
   .reading { font-size: 13px; margin-top: 6px; color: var(--text); }
   .reading .u { color: var(--dim); font-size: 10px; }
@@ -122,8 +122,38 @@
   .node .mac { color: var(--dim); font-family: var(--mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .node .st { color: var(--dim); font-size: 11px; }
 
-  #modes { left: 50%; transform: translateX(-50%); bottom: 32px; padding: 4px; display: flex; gap: 2px;
-    border-radius: 12px; }
+  #bottom { position: fixed; left: 50%; transform: translateX(-50%); bottom: 24px; z-index: 2;
+    width: min(760px, calc(100vw - 760px)); min-width: 520px; display: flex; flex-direction: column; gap: 10px; align-items: center; }
+  #bottom > .panel { position: static; }
+  #modes { padding: 4px; display: flex; gap: 2px; border-radius: 12px; align-items: center; }
+  #modes .label { padding: 0 10px 0 8px; }
+  #playback { width: 100%; padding: 12px 16px 10px; }
+  #playback .row { align-items: center; }
+  .seg { display: inline-flex; gap: 2px; }
+  .seg button { padding: 4px 10px; font-size: 11.5px; }
+  #pb-live.on { color: var(--green); }
+  #pb-time { font-family: var(--mono); font-size: 12px; color: var(--text); }
+  #pb-time.replay { color: var(--amber); }
+  #ribbon-wrap { position: relative; height: 26px; margin-top: 10px; }
+  #ribbon { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 5px; }
+  #scrub { position: absolute; inset: -6px 0; width: 100%; height: 38px; margin: 0; background: transparent;
+    -webkit-appearance: none; appearance: none; cursor: pointer; }
+  #scrub::-webkit-slider-runnable-track { height: 38px; background: transparent; }
+  #scrub::-webkit-slider-thumb { -webkit-appearance: none; width: 3px; height: 38px; background: #f1f5f9;
+    border-radius: 2px; box-shadow: 0 0 0 3px rgba(241,245,249,0.18); }
+  #scrub::-moz-range-thumb { width: 3px; height: 38px; background: #f1f5f9; border: 0; border-radius: 2px; }
+  .legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin: 0 4px 0 10px; vertical-align: -1px; }
+  #kpis { padding: 14px 16px; }
+  .kgrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
+  .kgrid .v { display: block; font-family: var(--mono); font-size: 20px; font-weight: 600; color: #f1f5f9; }
+  .kgrid .h { display: block; font-size: 11px; color: var(--dim); margin-top: 2px; }
+  #links th { font-weight: 500; font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: #5b6573;
+    text-align: right; padding: 0 0 4px 10px; }
+  #links th:first-child { text-align: left; padding-left: 0; }
+  #links td.zone { cursor: pointer; }
+  #links td.zone:hover { color: var(--cyan); }
+  #links td.zone .sub { display: block; font-size: 10.5px; color: var(--dim); font-family: var(--mono); }
+  .tag.ruler { font-family: var(--mono); font-size: 10px; font-weight: 500; color: #6b7584; letter-spacing: 0; transform: translate(-50%, 0); }
   button { font-family: var(--sans); font-size: 12.5px; font-weight: 500; letter-spacing: 0;
     color: var(--dim); background: transparent; border: 0; padding: 8px 14px; border-radius: 8px;
     cursor: pointer; transition: color 0.2s, background 0.2s; }
@@ -217,7 +247,8 @@
     #activity .sect { display: none; }
     #state { font-size: 20px; margin: 6px 0 2px; }
     #nodes { display: none; }
-    #modes { bottom: 16px; left: 16px; right: 16px; transform: none; justify-content: center; }
+    #bottom { bottom: 16px; left: 16px; right: 16px; transform: none; width: auto; min-width: 0; }
+    #playback { display: none; }
     #modes button { padding: 8px 8px; font-size: 10px; letter-spacing: 0.1em; }
     #tools, #info { display: none !important; }
   }
@@ -238,6 +269,15 @@
     <div class="badge" id="mode"><span class="dot"></span><span>CONNECTING</span></div>
   </div>
 
+  <div id="kpis" class="panel">
+    <div class="row"><span class="label">Activity</span><span class="label" id="kpi-win">last hour</span></div>
+    <div class="kgrid">
+      <div><span class="v" id="k-occ">—</span><span class="h">occupied</span></div>
+      <div><span class="v" id="k-ev">—</span><span class="h">motion events</span></div>
+      <div><span class="v" id="k-last">—</span><span class="h">since motion</span></div>
+    </div>
+  </div>
+
   <div id="sensors" class="panel">
     <span class="label">Sensors</span>
 
@@ -246,7 +286,7 @@
       <div class="sees about">Sees <b>movement</b> between the nodes. Blind to people sitting still.</div>
       <div class="sees" id="cal-line">—</div>
       <canvas id="csi-chart" aria-label="Wi-Fi motion score, last 2 minutes"></canvas>
-      <div class="axis"><span>−2 min</span><span>dashed line = threshold</span><span>now</span></div>
+      <div class="axis"><span>−2 min</span><span>strongest link vs its threshold</span><span>now</span></div>
     </div>
 
     <div class="sensor">
@@ -297,7 +337,8 @@
     <div class="row">
       <span class="label">Links</span><span class="label" id="linkcount">0/6</span>
     </div>
-    <table><tbody id="linkrows"></tbody></table>
+    <table><thead><tr><th>Zone · link</th><th>Rate</th><th title="received frames ÷ 40 sent per second">Delivery</th><th class="dbg">Signal</th><th>Disturbance</th></tr></thead>
+      <tbody id="linkrows"></tbody></table>
   </div>
 
   <div id="nodes" class="panel">
@@ -312,10 +353,27 @@
 
 
 
-<div id="modes" class="panel" role="group" aria-label="Camera">
-  <button data-mode="intro" title="Slow orbit around the room">Tour</button>
-  <button data-mode="overview" class="on">Overview</button>
-  <button data-mode="low" title="Low angle, closer to the floor">Close-up</button>
+<div id="bottom">
+  <div id="modes" class="panel" role="group" aria-label="Camera">
+    <span class="label">View</span>
+    <button data-mode="intro" title="Slow orbit around the room">Tour</button>
+    <button data-mode="overview" class="on">Overview</button>
+    <button data-mode="top" title="Straight down, like a floor plan">Top-down</button>
+    <button data-mode="low" title="Low angle, closer to the floor">Close-up</button>
+  </div>
+  <div id="playback" class="panel">
+    <div class="row">
+      <span class="label">Timeline</span>
+      <span id="pb-time">LIVE</span>
+      <span class="seg"><button data-win="3600" class="on">1 h</button><button data-win="86400">24 h</button>
+        <button id="pb-live" class="on" title="Back to live">● Live</button></span>
+    </div>
+    <div id="ribbon-wrap"><canvas id="ribbon"></canvas>
+      <input type="range" id="scrub" min="0" max="1000" value="1000" aria-label="Replay a past moment"></div>
+    <div class="axis"><span id="pb-from">—</span>
+      <span class="legend"><i style="background:var(--hot)"></i>moving<i style="background:var(--amber)"></i>still<i style="background:#e3a465"></i>recent<i style="background:#3a6f80"></i>empty</span>
+      <span>now</span></div>
+  </div>
 </div>
 
 <div id="tools" class="panel">
@@ -760,21 +818,43 @@ floor.visible = false;  // the dotted field outside the map read as a starfield
 scene.add(floor);
 
 // ---------------------------------------------------------------- room walls
-// A low architectural outline around the boards' footprint: the map is a room.
-const WALL_H = 0.9;
-const walls = new THREE.LineSegments(new THREE.BufferGeometry(),
-  new THREE.LineBasicMaterial({ color: 0x9fb3c8, transparent: true, opacity: 0.45 }));
-scene.add(walls);
+// A skeleton room around the boards: corner posts, floor and ceiling rails, a
+// stud every metre, a mid rail, and a door outline on each side wall. Room
+// context only; its size comes from the board layout plus a margin.
+const WALL_M = 1.8, DOOR_W_M = 0.8, DOOR_H_M = 1.5;
+const lineSeg = (color, opacity) => { const l = new THREE.LineSegments(new THREE.BufferGeometry(),
+  new THREE.LineBasicMaterial({ color, transparent: true, opacity, depthWrite: false })); scene.add(l); return l; };
+const walls = lineSeg(0xb4c6da, 0.5);      // frame
+const studs = lineSeg(0x9fb3c8, 0.14);     // studs, mid rail
+const doors = lineSeg(0xcfd9e6, 0.55);     // door outlines
+const rulerTags = [];
+function setGeom(obj, v) { obj.geometry.setAttribute("position", new THREE.Float32BufferAttribute(v, 3)); obj.geometry.computeBoundingSphere(); }
 function setRoom(lo, hi) {
   terrainUniforms.uRoom.value.set(lo.x, lo.y, hi.x, hi.y);
+  const H = WALL_M * scaleUPM, m = scaleUPM;
   const C = [[lo.x, lo.y], [hi.x, lo.y], [hi.x, hi.y], [lo.x, hi.y]];
-  const v = [];
+  const f = [], st = [], dr = [];
   for (let i = 0; i < 4; i++) {
     const [ax, az] = C[i], [bx, bz] = C[(i + 1) % 4];
-    v.push(ax, 0.02, az, bx, 0.02, bz, ax, WALL_H, az, bx, WALL_H, bz, ax, 0.02, az, ax, WALL_H, az);
+    f.push(ax, 0.02, az, bx, 0.02, bz, ax, H, az, bx, H, bz, ax, 0.02, az, ax, H, az);
+    st.push(ax, H * 0.5, az, bx, H * 0.5, bz);
+    const len = Math.hypot(bx - ax, bz - az), n = Math.floor(len / m);
+    for (let k = 1; k <= n; k++) {
+      const u = k * m / len; if (u > 0.98) break;
+      const x = ax + (bx - ax) * u, z = az + (bz - az) * u;
+      st.push(x, 0.02, z, x, H, z);
+    }
   }
-  walls.geometry.setAttribute("position", new THREE.Float32BufferAttribute(v, 3));
-  walls.geometry.computeBoundingSphere();
+  // doors: centred on the left and right walls
+  const dw = DOOR_W_M * m / 2, dh = DOOR_H_M * m, zc = (lo.y + hi.y) / 2;
+  for (const x of [lo.x, hi.x]) dr.push(x, 0.02, zc - dw, x, dh, zc - dw, x, dh, zc - dw, x, dh, zc + dw, x, dh, zc + dw, x, 0.02, zc + dw);
+  setGeom(walls, f); setGeom(studs, st); setGeom(doors, dr);
+  // metre rulers along the front and left floor edges
+  rulerTags.forEach(r => r.el.remove()); rulerTags.length = 0;
+  const addRuler = (txt, x, z) => { const el = document.createElement("div"); el.className = "tag ruler"; el.textContent = txt;
+    document.body.appendChild(el); rulerTags.push({ el, p: new THREE.Vector3(x, 0.05, z) }); };
+  for (let k = 0; k * m <= hi.x - lo.x + 1e-6; k++) addRuler(`${k} m`, lo.x + k * m, hi.y + 0.45);
+  for (let k = 1; k * m <= hi.y - lo.y + 1e-6; k++) addRuler(`${k} m`, lo.x - 0.55, hi.y - k * m);
 }
 
 // ---------------------------------------------------------------- cloud sea
@@ -904,6 +984,12 @@ class Tower {
     this.fanMat = new THREE.LineBasicMaterial({ color: new THREE.Color(1.6, 1.0, 0.45), transparent: true,
       opacity: 0.16, toneMapped: false });
     this.fan = new THREE.LineSegments(radarFanGeo, this.fanMat);
+    // the radar's field of view, filled: ±45° from the board, toward the room
+    const cone = new THREE.Mesh(new THREE.CircleGeometry(4.2, 40, -THREE.MathUtils.degToRad(45), THREE.MathUtils.degToRad(90)),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(0.25, 0.75, 0.95), transparent: true, opacity: 0.09,
+        depthWrite: false, side: THREE.DoubleSide, toneMapped: false }));
+    cone.rotation.x = -Math.PI / 2; cone.position.y = 0.03;
+    this.fan.add(cone);
     this.group.add(this.fan);
     this.pulses = [0, 1, 2].map(() => {
       const l = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(
@@ -1035,7 +1121,7 @@ function applyState(s) {
   }
   // the room: the boards' footprint plus ~0.5 m of floor around it
   const pts = Array.from({ length: Math.min(n, 3) }, (_, i) => nodePos(i, n));
-  const pad = 0.5 * scaleUPM;
+  const pad = 0.8 * scaleUPM;
   const lo = new THREE.Vector2(Math.min(...pts.map(p => p.x)) - pad, Math.min(...pts.map(p => p.y)) - pad);
   const hi = new THREE.Vector2(Math.max(...pts.map(p => p.x)) + pad, Math.max(...pts.map(p => p.y)) + pad);
   setRoom(lo, hi);
@@ -1442,10 +1528,18 @@ function emptyNote(g, w, h, text) {
   g.fillText(text, w / 2, h * 0.3 + 3);   // above the threshold line, not on it
 }
 
+function yLabels(g, w, items) {
+  g.font = "9.5px 'JetBrains Mono', monospace"; g.textAlign = "right"; g.fillStyle = "#4d5766";
+  for (const [yy, txt] of items) { g.fillText(txt, w - 2, Math.max(9, Math.min(yy + 3, 1e9))); }
+}
+
 function drawCsiChart() {
   const p = prepCanvas($("csi-chart")); if (!p) return;
   const [g, w, h] = p, zmin = -2, zmax = 9;
   const y = z => h - (Math.min(Math.max(z, zmin), zmax) - zmin) / (zmax - zmin) * h;
+  g.strokeStyle = "rgba(255,255,255,0.04)";
+  for (const z of [0, 6]) { g.beginPath(); g.moveTo(0, y(z)); g.lineTo(w, y(z)); g.stroke(); }
+  yLabels(g, w, [[y(ENTER_Z) - 4, "threshold"], [y(6) - 4, "2×"]]);
   const step = w / (HISTORY - 1);
   hist.forEach((d, i) => { if (d.ev) { g.fillStyle = "rgba(255,106,42,0.22)"; g.fillRect(xAt(i, w) - step / 2, 0, step + 0.5, h); } });
   g.strokeStyle = "rgba(255,255,255,0.06)"; g.beginPath(); g.moveTo(0, y(0)); g.lineTo(w, y(0)); g.stroke();
@@ -1466,6 +1560,9 @@ function drawRadarChart(status) {
   const p = prepCanvas($("radar-chart")); if (!p) return;
   const [g, w, h] = p, dmax = 6;
   const step = w / (HISTORY - 1);
+  g.strokeStyle = "rgba(255,255,255,0.04)";
+  for (const d of [2, 4]) { const yy = h - d / dmax * (h - 4) - 2; g.beginPath(); g.moveTo(0, yy); g.lineTo(w, yy); g.stroke(); }
+  yLabels(g, w, [2, 4, 6].map(d => [h - d / dmax * (h - 4) - 2 + 8, `${d} m`]));
   if (!hist.some(d => d.rp !== null)) {
     return emptyNote(g, w, h, status === "lost" ? "radar went silent" : "no radar data reaching this laptop");
   }
@@ -1488,7 +1585,7 @@ function drawRadarChart(status) {
 function setChip(el, text, color) { el.textContent = text; el.style.color = color; }
 
 function renderSensors(s, live, warm) {
-  pushHistory(s);
+  if (!replay) pushHistory(s);
   const anyEvent = s.links.some(l => l.event) || (s.activity && s.activity.zones && s.activity.zones.length > 0);
   if (!live.length) setChip($("csi-chip"), "NO LINKS", "var(--grey)");
   else if (warm < 1) setChip($("csi-chip"), `WARMING ${(warm * 100).toFixed(0)}%`, "#8a94a6");
@@ -1545,6 +1642,34 @@ function renderSensors(s, live, warm) {
   });
 }
 
+// zones: a name per board pair, kept in this browser
+const ZONES_KEY = "mesh.zones";
+let zoneNames = {};
+try { zoneNames = JSON.parse(localStorage.getItem(ZONES_KEY)) || {}; } catch { zoneNames = {}; }
+const pairKey = l => [l.rx_id, l.tx_id].sort().join("|");
+const zoneName = l => zoneNames[pairKey(l)] || `${[l.rx_id, l.tx_id].sort().join(" ↔ ")}`;
+function renameZone(key) {
+  const cur = zoneNames[key] || "";
+  const name = prompt(`Name the zone between ${key.replace("|", " and ")} (e.g. Desk, Door, Bed). Empty resets it.`, cur);
+  if (name === null) return;
+  if (name.trim()) zoneNames[key] = name.trim().slice(0, 24); else delete zoneNames[key];
+  try { localStorage.setItem(ZONES_KEY, JSON.stringify(zoneNames)); } catch { /* private mode */ }
+  if (latest) renderHud(latest);
+}
+
+// one sentence from the live values behind the verdict
+function fusedSentence(s) {
+  const parts = [];
+  const ev = s.links.filter(l => l.live && l.event);
+  if (ev.length) {
+    const top = ev.reduce((a, b) => ((b.level ?? b.score ?? 0) > (a.level ?? a.score ?? 0) ? b : a));
+    parts.push(`Wi-Fi motion in ${zoneName(top)}${top.level != null ? ` (${top.level.toFixed(1)}σ)` : ""}`);
+  }
+  const r = s.radar;
+  if (r && r.present) parts.push(`radar ${r.moving ? "moving" : "still"} target${r.distance_raw > 0 ? ` at ${(r.distance_raw / 100).toFixed(1)} m` : ""}`);
+  return parts.length ? parts.join(" · ") : s.activity.detail;
+}
+
 function fmtDur(sec) {
   sec = Math.max(0, Math.round(sec || 0));
   if (sec < 60) return `${sec}s`;
@@ -1552,12 +1677,15 @@ function fmtDur(sec) {
   return m < 60 ? `${m}m ${String(sec % 60).padStart(2, "0")}s` : `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
 }
 
+const TX_HZ = 40;   // firmware CONFIG_MESH_TX_HZ
+document.addEventListener("click", e => { const td = e.target.closest("td.zone"); if (td) renameZone(td.dataset.zone); });
+
 function renderHud(s) {
   const mode = $("mode");
   const demo = s.mode === "demo";
-  mode.innerHTML = `<span class="dot" style="background:${demo ? "var(--amber)" : "var(--green)"}"></span>` +
-    `<span>${demo ? "SIMULATED" : "LIVE"}</span>`;
-  mode.style.color = demo ? "var(--amber)" : "var(--green)";
+  const badge = replay ? ["REPLAY", "var(--amber)"] : demo ? ["SIMULATED", "var(--amber)"] : ["LIVE", "var(--green)"];
+  mode.innerHTML = `<span class="dot" style="background:${badge[1]}"></span><span>${badge[0]}</span>`;
+  mode.style.color = badge[1];
   mode.title = demo ? "Demo mode: synthetic serial lines. Not a measurement." : "";
 
   $("subtitle").textContent = `Wi-Fi mesh + mmWave radar · channel ${s.channel ?? "—"}`;
@@ -1569,7 +1697,7 @@ function renderHud(s) {
   $("activity").style.setProperty("--state", STATE_COLOR[a.state] || "var(--line)");
   $("headline").textContent = HEADLINE[a.state] || "";
   $("source").textContent = a.source;
-  $("detail").textContent = a.detail;
+  $("detail").textContent = fusedSentence(s);
   // People: a real count when the engine has one; otherwise what presence
   // honestly supports -- 0 when the room reads empty, 1+ when anyone is seen.
   const occupied = ["MOVING", "STILL PRESENCE", "RECENT MOTION"].includes(a.state);
@@ -1617,14 +1745,16 @@ function renderHud(s) {
       : l.warm < 1 ? `warm ${(l.warm * 100).toFixed(0)}%`
       : l.calibrated && l.level !== null ? `${l.level.toFixed(1)}σ / ${l.threshold}`
       : `|z| ${Math.abs(l.z).toFixed(1)}`;
+    const deliv = l.live ? Math.min(l.rate / TX_HZ, 1) : 0;
+    const dcol = deliv >= 0.6 ? "var(--green)" : deliv >= 0.3 ? "var(--amber)" : "var(--hot)";
     return `<tr style="opacity:${l.live ? 1 : 0.35}" title="${l.calibrated
-        ? "deviation from this link's empty-room baseline, in robust sigmas / threshold"
-        : "change against this link's own last 45 s (not calibrated)"}">
-      <td>${esc(l.rx_id)} ← ${esc(l.tx_id)}</td>
+        ? "Disturbance: deviation from this link's empty-room baseline / threshold. Click the name to rename the zone."
+        : "Disturbance: change against this link's own last 45 s (not calibrated)"}">
+      <td class="zone" data-zone="${esc(pairKey(l))}">${esc(zoneName(l))}<span class="sub">${esc(l.rx_id)} ← ${esc(l.tx_id)}</span></td>
       <td class="n">${l.live ? l.rate.toFixed(0) + "/s" : "—"}</td>
+      <td class="n"><div class="zbar" title="${(deliv * 100).toFixed(0)}%"><i style="width:${deliv * 100}%;background:${dcol}"></i></div></td>
       <td class="n dbg">${l.rssi === null ? "—" : l.rssi.toFixed(0) + " dBm"}</td>
-      <td class="n dbg">${reading}</td>
-      <td class="n"><div class="zbar"><i style="width:${zw}%;background:${col}"></i></div></td></tr>`;
+      <td class="n"><span class="dbg">${reading} </span><div class="zbar" style="display:inline-block;vertical-align:middle"><i style="width:${zw}%;background:${col}"></i></div></td></tr>`;
   }).join("") : `<tr><td style="color:var(--dim)">no links yet — needs 2+ mesh nodes</td></tr>`;
 
   const n = Math.max(s.expected_nodes, s.nodes.length);
@@ -1646,7 +1776,8 @@ function renderHud(s) {
 
 // ---------------------------------------------------------------- camera modes
 const PRESETS = {
-  overview: { pos: new THREE.Vector3(0, 17, 21.5), rotate: 0 },
+  overview: { pos: new THREE.Vector3(0, 24, 33), rotate: 0 },
+  top: { pos: new THREE.Vector3(0, 40, 0.01), rotate: 0 },
   low: { radius: 19, height: 6.8, rotate: 0.35 },
   intro: { radius: 30, height: 16, rotate: 0.9 },
 };
@@ -1715,7 +1846,7 @@ function connect() {
     }
   };
   socket.onmessage = ev => {
-    try { const msg = JSON.parse(ev.data); if (msg.type === "state") applyState(msg); }
+    try { const msg = JSON.parse(ev.data); if (msg.type === "state" && !replay) applyState(msg); }
     catch (err) { console.error("bad state message", err); }
   };
   socket.onclose = () => { $("conn").classList.add("show"); setTimeout(connect, 1500); };
@@ -1723,6 +1854,74 @@ function connect() {
 }
 connect();
 ensureTowers(3);
+
+// ---------------------------------------------------------------- timeline + replay
+// The server indexes every logged step (0.5 s); the ribbon shows the state over
+// the window and the scrubber replays the full logged snapshot at any moment.
+let replay = false, histWin = 3600, histData = null, scrubTimer = null;
+const RIBBON = { "MOVING": "#ff6a2a", "STILL PRESENCE": "#ffb547", "RECENT MOTION": "#e3a465", "EMPTY": "#3a6f80",
+  "NO MOTION": "#56657a", "WARMING UP": "#2a313b", "NO SIGNAL": "#1a1f26" };
+const OCCUPIED = new Set(["MOVING", "STILL PRESENCE", "RECENT MOTION"]);
+const hhmm = t => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: histWin <= 3600 ? "2-digit" : undefined });
+
+async function loadHistory() {
+  try { histData = await (await fetch(`/api/history?seconds=${histWin}`)).json(); } catch { return; }
+  drawRibbon(); renderKpis();
+}
+function drawRibbon() {
+  const p = prepCanvas($("ribbon")); if (!p || !histData) return;
+  const [g, w, h] = p, { from, now, segments } = histData, span = now - from;
+  g.fillStyle = "rgba(255,255,255,0.03)"; g.fillRect(0, 0, w, h);
+  for (const [a, b, st] of segments) {
+    g.fillStyle = RIBBON[st] || "#2a313b";
+    g.fillRect((a - from) / span * w, 3, Math.max((b - a) / span * w, 1), h - 6);
+  }
+  $("pb-from").textContent = hhmm(from);
+}
+function renderKpis() {
+  if (!histData) return;
+  const { now, segments } = histData;
+  let covered = 0, occ = 0, events = 0, lastMove = null;
+  for (const [a, b, st] of segments) {
+    covered += b - a;
+    if (OCCUPIED.has(st)) occ += b - a;
+    if (st === "MOVING") { events++; lastMove = b; }
+  }
+  $("k-occ").textContent = covered > 0 ? `${Math.round(occ / covered * 100)}%` : "—";
+  $("k-ev").textContent = String(events);
+  const cur = segments.length ? segments[segments.length - 1][2] : null;
+  $("k-last").textContent = cur === "MOVING" ? "now" : lastMove ? fmtDur(now - lastMove) : "—";
+  $("kpi-win").textContent = histWin <= 3600 ? "last hour" : "last 24 h";
+}
+function goLive() {
+  replay = false; $("scrub").value = 1000; $("pb-live").classList.add("on");
+  $("pb-time").textContent = "LIVE"; $("pb-time").classList.remove("replay");
+  if (latest) renderHud(latest);
+}
+$("scrub").addEventListener("input", () => {
+  if (!histData) return;
+  const v = Number($("scrub").value);
+  if (v >= 998) { goLive(); return; }
+  replay = true; $("pb-live").classList.remove("on");
+  const t = histData.from + v / 1000 * (histData.now - histData.from);
+  $("pb-time").textContent = `REPLAY ${hhmm(t)}`; $("pb-time").classList.add("replay");
+  clearTimeout(scrubTimer);
+  scrubTimer = setTimeout(async () => {
+    try {
+      const r = await fetch(`/api/at?t=${t}`);
+      if (r.ok && replay) applyState(await r.json());
+    } catch { /* keep the last frame */ }
+  }, 60);
+});
+$("pb-live").addEventListener("click", goLive);
+document.querySelectorAll("#playback [data-win]").forEach(b => b.addEventListener("click", () => {
+  histWin = Number(b.dataset.win);
+  document.querySelectorAll("#playback [data-win]").forEach(x => x.classList.toggle("on", x === b));
+  goLive(); loadHistory();
+}));
+loadHistory();
+setInterval(() => { if (!replay) loadHistory(); }, 5000);
+addEventListener("resize", drawRibbon);
 
 // ---------------------------------------------------------------- setup dialog
 const LAST_KEY = "mesh.nodes";
@@ -1814,6 +2013,7 @@ function frame() {
     tw.tag.style.left = `${(tmp.x * 0.5 + 0.5) * innerWidth}px`;
     tw.tag.style.top = `${(-tmp.y * 0.5 + 0.5) * innerHeight}px`;
   });
+  for (const r of rulerTags) placeTag(r.el, r.p, camMode !== "intro");
   for (const el of motionTags.values()) {
     const on = el.dataset.on === "1" && el.arc && el.arc.curve;
     if (on) { el.arc.curve.getPoint(0.5, midPoint); midPoint.y += 0.9; }
