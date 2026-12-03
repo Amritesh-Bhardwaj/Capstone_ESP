@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import re
 import time
 
 import numpy as np
@@ -77,6 +78,23 @@ RADAR_MIN_CHANGES = 4
 # sitting recording, which read EMPTY. Hold "present" this long after the last
 # sighting -- the same idea as the motion timeout.
 RADAR_KEEP_S = 15.0
+# Calibrated radar presence. The module's own present flag dropped a seated
+# person for a whole minute (2026-12-04, take 01-24-53: 0 of 567 reports) while
+# that person's gate energy stayed ~2.5x the empty room's. With a radar
+# baseline in the profile (mesh_calibrate.py), presence is instead: the
+# RADAR_PCTL-th percentile of energy over RADAR_WIN_S, per gate, robust-z
+# against the empty room, max over gates, past the calibrated threshold.
+# A still person's micro-motion comes in bursts; a 2 s median smoothed them
+# away for someone seated ~1 m from the radar (take 01-44-52: 40% of windows).
+# Swept 2/4/6 s x median/mean/p90 on all 2026-12-04 takes: 6 s p90 gave held-out
+# empty 0% (4 takes), seated 100% / 100% / 93%, walking 100%.
+RADAR_WIN_S = 6.0
+RADAR_PCTL = 90
+RADAR_WIN_MIN = 30     # reports needed in the window (~9.5/s)
+# ...for this many consecutive steps: one window touching the threshold in an
+# empty room (01-10-17 at 53.5 s, score 8.0 vs 8.0, 2 s median) otherwise
+# became 15 s of presence through RADAR_KEEP_S.
+RADAR_RUN = 3
 # A link is active only after this many consecutive windows past its
 # threshold: one window at 6.2 against 5.9 while seated read as MOVING.
 ACTIVE_RUN = 2
@@ -112,6 +130,21 @@ class Link:
         return self.cal is not None or len(self.detector.long) >= self.detector.n_long
 
 
+def radar_score(energy, cal: dict) -> float:
+    """Strongest gate's robust deviation above the empty room's energy."""
+    med = np.asarray(cal["median"], float)
+    mad = np.asarray(cal["mad"], float)
+    e = np.asarray(energy, float)[: len(med)]
+    return float(np.max((e - med) / mad))
+
+
+# A mesh MAC, exactly: 1A:xx:xx:xx:xx:xx. Serial corruption can splice two
+# rows so that a valid CSI payload follows a garbage receiver field; on
+# 2026-12-04 one such row created a fourth "node" whose MAC was a run of CSI
+# numbers, renumbering every real board on the map.
+MESH_MAC_RE = re.compile(r"^1A(:[0-9A-Fa-f]{2}){5}$")
+
+
 class MeshEngine:
     def __init__(self, expected_nodes: int = 3, mode: str = "live",
                  step_s: float = STEP_S, window_s: float = WINDOW_S,
@@ -128,6 +161,11 @@ class MeshEngine:
         self.radar_since_motion = float("inf")
         self.radar_last_seen = float("-inf")    # last report with a target
         self.radar_local_t = float("-inf")      # last report printed by the radar node itself
+        self.radar_energy: collections.deque = collections.deque()  # (t, energy per gate)
+        self.radar_cal: dict | None = (profile or {}).get("radar")
+        self.radar_score: float | None = None   # calibrated presence score, if calibrated
+        self.radar_run = 0                      # consecutive steps past the radar threshold
+        self.radar_last_distance = 0            # last distance the module reported with a target
         self.expected_nodes = expected_nodes
         self.mode = mode
         self.step_s = step_s
@@ -162,8 +200,13 @@ class MeshEngine:
                 self.rejected += 1
                 return
             rx, tx = parts[1], parts[2]
-            if not tx.startswith("1A:"):
+            if not MESH_MAC_RE.match(tx):
+                if tx.startswith("1A:"):
+                    self.rejected += 1      # a mesh row with a corrupt MAC
                 return  # only mesh transmitters; firmware filters these too
+            if not MESH_MAC_RE.match(rx):
+                self.rejected += 1
+                return
             self.port_node[port] = rx
             self._usb(rx, port, now)
             self._node(rx)["last_rx"] = now
@@ -201,8 +244,10 @@ class MeshEngine:
                 if node:
                     self._node(node)
                 self.radar = {"reading": reading, "t": now, "port": port, "node": node}
-                if reading.present:
+                if reading.present and self.radar_cal is None:
                     self.radar_last_seen = now
+                if reading.present and reading.distance > 0:
+                    self.radar_last_distance = reading.distance
                 # Each report can arrive twice: printed by the radar node and
                 # relayed by a peer. Track one path only, or every distance
                 # change is counted twice and interleaved copies look like jumps.
@@ -210,11 +255,14 @@ class MeshEngine:
                     self.radar_local_t = now
                 if reading.source is None or now - self.radar_local_t > 1.0:
                     self.radar_track.append((now, reading.present, reading.distance))
+                    self.radar_energy.append((now, reading.energy))
+                while self.radar_energy and self.radar_energy[0][0] < now - RADAR_WIN_S:
+                    self.radar_energy.popleft()
                 while self.radar_track and self.radar_track[0][0] < now - RADAR_MOVE_S:
                     self.radar_track.popleft()
         elif line.startswith("MESH_NODE,"):
             mac = line.split(",")[1].strip()
-            if mac.startswith("1A:"):
+            if MESH_MAC_RE.match(mac):
                 self.port_node[port] = mac
                 self._usb(mac, port, now)
 
@@ -268,6 +316,14 @@ class MeshEngine:
         changes = sum(1 for a, b in zip(d, d[1:]) if a != b)
         return std >= RADAR_MOVE_STD and changes >= RADAR_MIN_CHANGES, std
 
+    def radar_calibrated_score(self, now: float) -> float | None:
+        """Max per-gate robust z of the last RADAR_WIN_S of energy vs the empty room."""
+        cal = self.radar_cal
+        e = [en for t, en in self.radar_energy if t >= now - RADAR_WIN_S]
+        if cal is None or len(e) < RADAR_WIN_MIN or not self._radar_fresh(now):
+            return None
+        return radar_score(np.percentile(np.asarray(e, float), RADAR_PCTL, axis=0), cal)
+
     def radar_present(self, now: float) -> bool:
         """Present now, or within RADAR_KEEP_S of the last sighting."""
         return bool(self._radar_fresh(now)) and now - self.radar_last_seen <= RADAR_KEEP_S
@@ -280,9 +336,19 @@ class MeshEngine:
         live = [l for l in self.links.values() if now - l.last_t <= STALE_S]
         warm = [l for l in live if l.ready()]
         radar = self._radar_fresh(now)
+        self.radar_score = self.radar_calibrated_score(now)
+        above = self.radar_score is not None and self.radar_score >= self.radar_cal["threshold"]
+        self.radar_run = self.radar_run + 1 if above else 0
+        if self.radar_run >= RADAR_RUN:
+            self.radar_last_seen = now
         radar_present = self.radar_present(now)
         radar_moving, _ = self.radar_motion(now)
         moving = [l for l in warm if l.since_active <= MOVING_HOLD_S]
+        # The 45 s "recent motion" hold stands in for a sensor that sees still
+        # people. A calibrated radar is that sensor (seated: 100% / 96%), so
+        # when it is reporting and sees nobody, the hold ends: one CSI spike in
+        # an empty room (00-52-02) otherwise read as 45 s of occupancy.
+        radar_clears = self.radar_score is not None and not radar_present
         held = [l for l in warm if l.since_active <= HOLD_S]
         self.radar_since_motion = 0.0 if radar_moving else self.radar_since_motion + self.step_s
 
@@ -302,10 +368,11 @@ class MeshEngine:
         elif radar_present:
             state, source = "STILL PRESENCE", "RADAR"
             lost = now - self.radar_last_seen
-            detail = ("radar target, no motion on any link" if radar["reading"].present else
+            seen = now - self.radar_last_seen < 1.0
+            detail = ("radar target, no motion on any link" if seen else
                       f"radar lost the target {lost:.0f} s ago; holding presence for "
                       f"{RADAR_KEEP_S:.0f} s (still people fade in and out)")
-        elif held:
+        elif held and not radar_clears:
             last = min(l.since_active for l in held)
             state, source = "RECENT MOTION", "CSI"
             detail = f"last motion {last:.0f} s ago, clears at {HOLD_S:.0f} s"
@@ -313,6 +380,17 @@ class MeshEngine:
             # Without a baseline, "empty" would be a guess. The radar branch
             # above still reports a still occupant during warm-up.
             state, source, detail = "WARMING UP", "CSI", "building the 45 s baseline"
+        elif radar and self.radar_cal is not None and self.radar_score is None:
+            # A calibrated radar needs RADAR_WIN_MIN reports before it has an
+            # opinion; until then "empty" would be a claim nothing has checked
+            # (read EMPTY for ~2 s after a restart with 4 people in the room).
+            state, source, detail = "WARMING UP", "RADAR", "filling the radar window"
+        elif radar and self.radar_cal is not None and 0 < self.radar_run < RADAR_RUN:
+            # the radar is past its threshold but not yet confirmed: keep the
+            # current verdict rather than call the room empty for that second
+            # (read WARMING UP -> EMPTY -> STILL PRESENCE with a person seated)
+            state, source, detail = (self.activity["state"], self.activity["source"],
+                                     self.activity["detail"])
         elif radar:
             # Only the radar can vouch for "empty": CSI cannot see a still
             # person, so "no motion" alone says nothing about occupancy.
@@ -393,8 +471,17 @@ class MeshEngine:
         if radar:
             r = radar["reading"]
             moving, spread = self.radar_motion(now)
+            # With a calibration, "present" is the engine's decision, not the
+            # module's flag: the flag dropped a seated person for a whole
+            # minute (01-24-53) while the calibrated energy still saw them.
+            # The distance is then the last one the module gave with a target.
+            present = self.radar_present(now) if self.radar_cal else r.present
+            distance = r.distance if r.present else (self.radar_last_distance if present else 0)
             radar_out = {"node": radar_node, "node_id": self.label(radar_node) if radar_node else None,
-                         "present": r.present, "distance_raw": r.distance,
+                         "present": present, "module_present": r.present, "distance_raw": distance,
+                         "calibrated": self.radar_cal is not None,
+                         "score": None if self.radar_score is None else round(self.radar_score, 1),
+                         "score_threshold": self.radar_cal["threshold"] if self.radar_cal else None,
                          "moving": moving,
                          "distance_std": None if spread is None else round(spread, 2),
                          "move_threshold": RADAR_MOVE_STD,
@@ -441,7 +528,7 @@ class MeshEngine:
                          # standing still read 0.46, one sitting 0.94: DATA.md 3),
                          # and this radar reports a single target.
                          "people": None,
-                         "people_note": "not countable: one link plus a single-target radar"},
+                         "people_note": "presence only, not a head count"},
             "events": [{"ago_s": round(now - e["t"], 1), "state": e["state"],
                         "source": e["source"]} for e in self.events],
             "rejected_rows": self.rejected,
