@@ -1,0 +1,5 @@
+# Applied on top of sdkconfig.defaults when building for the ESP32-C3.
+# Boards with native USB (port shows as /dev/cu.usbmodem*) have no UART bridge:
+# the console must go over the chip's USB-Serial-JTAG, or nothing reaches the
+# host. Baud is irrelevant on this path.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y

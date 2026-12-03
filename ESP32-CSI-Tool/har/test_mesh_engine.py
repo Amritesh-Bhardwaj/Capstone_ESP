@@ -1,0 +1,380 @@
+"""Mesh engine + dashboard server, driven by the simulator's scripted scenario.
+
+The simulator is crude on purpose; these tests check the plumbing and the
+decision logic, not detection performance.
+"""
+
+import sys
+import pathlib
+
+import mesh_sim
+from mesh_engine import MeshEngine
+
+sys.path.insert(0, str(pathlib.Path(__file__).parent / "dashboard"))
+
+
+def run(seconds, script=None, engine=None, sim=None):
+    sim = sim or mesh_sim.MeshSim(script=script)
+    eng = engine or MeshEngine(mode="demo")
+    states = {}
+    for step in range(1, int(seconds * 2) + 1):
+        t = step * 0.5
+        for node, line, tl in sim.lines_until(t):
+            eng.feed_line(line, f"sim{node}", now=tl)
+        eng.step(now=t)
+        states[t] = eng.snapshot(now=t)
+    return eng, states
+
+
+def test_all_six_links_at_tx_rate():
+    _, s = run(10)
+    last = s[10.0]
+    assert len(last["nodes"]) == 3 and all(n["status"] == "live" for n in last["nodes"])
+    assert len(last["links"]) == 6
+    assert all(38 <= l["rate"] <= 42 for l in last["links"]), [l["rate"] for l in last["links"]]
+    assert last["rejected_rows"] == 0
+
+
+def test_scenario_states():
+    _, s = run(150)
+    assert s[30.0]["activity"]["state"] == "WARMING UP"
+    assert s[54.0]["activity"]["state"] == "EMPTY"
+    assert s[65.0]["activity"]["state"] == "MOVING"
+    assert s[110.0]["activity"]["state"] == "STILL PRESENCE"
+    assert s[110.0]["activity"]["source"] == "RADAR"
+    assert s[150.0]["activity"]["state"] == "RECENT MOTION"
+
+
+def test_still_person_does_not_fire_csi():
+    still = lambda t: (None, False) if t < 50 else (mesh_sim.np.array([0.3, 0.2]), False)
+    _, s = run(110, script=still)
+    assert all(not l["event"] for l in s[110.0]["links"])
+    assert s[110.0]["activity"]["state"] == "STILL PRESENCE"
+
+
+def test_motion_near_one_link_ranks_it_highest():
+    # pace the middle of the ESP-02 <-> ESP-03 segment; standing *at* a node
+    # would disturb every link touching it, which is physically right
+    p2, p3 = mesh_sim.node_positions(3)[1:]
+    def script(t):
+        if t < 50:
+            return None, False
+        f = 0.25 + 0.5 * abs(((t - 50) / 4) % 2 - 1)
+        return p2 * (1 - f) + p3 * f, True
+    # calibrated, as the live system runs: deviation from each link's empty room
+    _, s = run(66, script=script, engine=MeshEngine(mode="demo", profile=calibrated(3)))
+    mean = {}
+    for t in [x * 0.5 for x in range(108, 133)]:        # 54 s .. 66 s
+        for l in s[t]["links"]:
+            mean.setdefault(frozenset((l["rx_id"], l["tx_id"])), []).append(l["level"] or 0.0)
+    mean = {k: sum(v) / len(v) for k, v in mean.items()}  # both directions of a pair pooled
+    top = max(mean, key=mean.get)
+    assert top == {"ESP-02", "ESP-03"}, mean
+
+
+def test_unplugged_board_goes_tx_only_and_stale_links_drop():
+    eng, _ = run(20)
+    sim = mesh_sim.MeshSim()
+    # past USB_STALE_S (7 s): boards re-announce every 5 s, so a board is not
+    # called unplugged on the first quiet moment
+    for node, line, t in sim.lines_until(28.0):
+        if t > 20 and node != 2:       # ESP-03's receptions stop reaching us
+            eng.feed_line(line, f"sim{node}", now=t)
+    eng.step(now=28.0)
+    snap = eng.snapshot(now=28.0)
+    status = {n["id"]: n["status"] for n in snap["nodes"]}
+    assert status["ESP-03"] == "tx-only", status
+    dead = [l for l in snap["links"] if l["rx_id"] == "ESP-03"]
+    assert dead and all(not l["live"] and l["rate"] == 0 for l in dead)
+
+
+def test_server_websocket_handshake():
+    from fastapi.testclient import TestClient
+    import mesh_server
+
+    eng, _ = run(5)
+    runner = mesh_server.Runner(eng, None)
+    client = TestClient(mesh_server.build_app(runner))
+    assert client.get("/").status_code == 200
+    assert client.get("/api/state").json()["mode"] == "demo"
+    with client.websocket_connect("/ws") as ws:       # was HTTP 403 in rank_server once
+        msg = ws.receive_json()
+    assert msg["type"] == "state" and len(msg["links"]) == 6
+
+
+def feed_as_laptop(eng, sim, t_end, plugged=1, relay=True):
+    """Only board ``plugged`` is on USB. The radar node (0) is on a power bank,
+    so its radar reaches the laptop only if the plugged board relays it."""
+    for node, line, t in sim.lines_until(t_end):
+        if line.startswith("MMWAVE,"):
+            if relay:
+                eng.feed_line(f"{line},{sim.macs[node]}", f"sim{plugged}", now=t)
+        elif node == plugged:
+            eng.feed_line(line, f"sim{plugged}", now=t)
+
+
+def test_two_seated_people_without_radar_is_not_empty():
+    """The live situation: two people already seated, radar not reaching us."""
+    seated = lambda t: (mesh_sim.np.array([0.0, 0.2]), False)
+    sim, eng = mesh_sim.MeshSim(n_nodes=2, script=seated), MeshEngine(expected_nodes=2)
+    for step in range(1, 121):
+        feed_as_laptop(eng, sim, step * 0.5, relay=False)
+        eng.step(now=step * 0.5)
+    a = eng.snapshot(now=60.0)["activity"]
+    assert a["state"] == "NO MOTION", a      # was EMPTY: a false claim
+    assert "occupancy unknown" in a["detail"]
+    assert a["people"] is None
+
+
+def test_relayed_radar_sees_the_seated_people():
+    seated = lambda t: (mesh_sim.np.array([0.0, 0.2]), False)
+    sim, eng = mesh_sim.MeshSim(n_nodes=2, script=seated), MeshEngine(expected_nodes=2)
+    for step in range(1, 121):
+        feed_as_laptop(eng, sim, step * 0.5, relay=True)
+        eng.step(now=step * 0.5)
+    s = eng.snapshot(now=60.0)
+    assert s["activity"]["state"] == "STILL PRESENCE", s["activity"]
+    assert s["radar"]["node"] == sim.macs[0]               # attributed to the radar node,
+    status = {n["mac"]: (n["status"], n["radar"]) for n in s["nodes"]}
+    assert status[sim.macs[0]] == ("tx-only", True)        # not the laptop's board
+    assert status[sim.macs[1]] == ("rx-only", False)
+
+
+def test_plugged_in_node_that_hears_nothing():
+    """Live 2026-12-01: the radar ESP32 on USB, C3 -> ESP32 direction silent.
+    Its local radar lines carry no source, and its boot banner came before the
+    host started; the periodic MESH_NODE banner is what identifies it."""
+    sim = mesh_sim.MeshSim(n_nodes=2, script=lambda t: (mesh_sim.np.array([0.0, 0.2]), False))
+    eng = MeshEngine(expected_nodes=2)
+    esp32, c3 = sim.macs
+    owners = set()
+    for step in range(1, 41):
+        t_end = step * 0.5
+        for node, line, t in sim.lines_until(t_end):
+            if line.startswith("MESH_NODE"):
+                continue                          # the boot banner was missed
+            if node == 0 and line.startswith("MMWAVE,"):
+                eng.feed_line(line, "esp32", now=t)                 # local, no source
+                eng.feed_line(f"{line},{esp32}", "c3", now=t)       # relayed by the C3
+            elif node == 1 and line.startswith("CSI_DATA"):
+                eng.feed_line(line, "c3", now=t)                    # only C3 receives
+        if step % 10 == 0:
+            eng.feed_line(f"MESH_NODE,{esp32},channel=6,tx_hz=40", "esp32", now=t_end)
+        eng.step(now=t_end)
+        snap = eng.snapshot(now=t_end)
+        if snap["radar"]:
+            owners.add(snap["radar"]["node"])
+    assert owners == {esp32}, owners                       # never flickers to "unknown"
+    nodes = {n["mac"]: n for n in eng.snapshot(now=20.0)["nodes"]}
+    assert nodes[esp32]["status"] == "live" and nodes[esp32]["receiving"] is False
+    assert nodes[c3]["receiving"] is True
+
+
+def test_empty_needs_the_radar():
+    sim, eng = mesh_sim.MeshSim(n_nodes=2, script=lambda t: (None, False)), MeshEngine(expected_nodes=2)
+    for step in range(1, 121):
+        feed_as_laptop(eng, sim, step * 0.5, relay=True)
+        eng.step(now=step * 0.5)
+    a = eng.snapshot(now=60.0)["activity"]
+    assert a["state"] == "EMPTY" and "radar sees no target" in a["detail"], a
+
+
+def test_motion_names_the_zone():
+    def walk(t):
+        return (None, False) if t < 50 else (mesh_sim.np.array([0.4 * ((t % 4) - 2), 0.1]), True)
+    sim, eng = mesh_sim.MeshSim(n_nodes=2, script=walk), MeshEngine(expected_nodes=2)
+    for step in range(1, 121):
+        feed_as_laptop(eng, sim, step * 0.5, relay=True)
+        eng.step(now=step * 0.5)
+    a = eng.snapshot(now=60.0)["activity"]
+    assert a["state"] == "MOVING" and a["zones"] == ["ESP-01 <-> ESP-02"], a
+
+
+def sim_rows(sim, t_end, t0=0.0):
+    """A simulator run as mesh_record.py rows: (time, port, line)."""
+    return [(t0 + t, f"sim{node}", line) for node, line, t in sim.lines_until(t_end)]
+
+
+def calibrated(n_nodes=2):
+    import mesh_calibrate
+    empty = mesh_sim.MeshSim(n_nodes=n_nodes, script=lambda t: (None, False), seed=3)
+    return mesh_calibrate.build(sim_rows(empty, 90.0), "sim_empty.lines")
+
+
+def test_calibration_from_an_empty_recording():
+    import mesh_calibrate
+    profile = calibrated()
+    assert len(profile["links"]) == 2
+    for cal in profile["links"].values():
+        assert cal["threshold"] >= mesh_calibrate.MIN_THRESHOLD and cal["spread"] > 0
+    # null control: a second empty run must not look active
+    other = mesh_sim.MeshSim(n_nodes=2, script=lambda t: (None, False), seed=11)
+    for c in mesh_calibrate.check(profile, sim_rows(other, 90.0)).values():
+        assert c["false_active_pct"] < 1.0, c
+
+
+def test_calibrated_link_stays_moving_through_continuous_motion():
+    """The live failure: people moving the whole time never read MOVING,
+    because the 45 s baseline became 'moving' itself."""
+    walk = lambda t: (mesh_sim.np.array([0.4 * ((t % 4) - 2), 0.1]), True)
+    sim = mesh_sim.MeshSim(n_nodes=2, script=walk, seed=5)
+    eng = MeshEngine(expected_nodes=2, profile=calibrated())
+    states = []
+    for step in range(1, 241):          # 2 minutes of non-stop walking
+        for node, line, t in sim.lines_until(step * 0.5):
+            if not line.startswith("MMWAVE"):        # CSI only: no radar help
+                eng.feed_line(line, f"sim{node}", now=t)
+        eng.step(now=step * 0.5)
+        states.append(eng.activity["state"])
+    late = states[20:]                   # after the first 10 s
+    assert late.count("MOVING") / len(late) > 0.9, set(late)
+    snap = eng.snapshot(now=120.0)
+    assert all(l["calibrated"] and l["warm"] == 1.0 for l in snap["links"])
+    assert snap["calibration"]["applied"] == 2
+
+
+def test_falling_rank_counts_as_activity():
+    """On the mesh link people push the rank *down*; a one-direction detector
+    never fired. Calibrated deviation is direction-free."""
+    eng = MeshEngine(expected_nodes=2, profile={"created": "2026-12-01T00:00:00", "frames": 64, "links": {
+        "1A:00:00:00:00:01|1A:00:00:00:00:02": {"median": 34.2, "spread": 1.0, "threshold": 4.0}}})
+    link = eng.links.setdefault(("1A:00:00:00:00:01", "1A:00:00:00:00:02"),
+                                __import__("mesh_engine").Link(
+                                    "1A:00:00:00:00:01", "1A:00:00:00:00:02",
+                                    __import__("presence_events").EventDetector(0.5, confirm_level=None)))
+    link.cal = eng.profile["links"]["1A:00:00:00:00:01|1A:00:00:00:00:02"]
+    for rank, active in ((34.0, False), (7.4, True), (40.0, True), (35.5, False)):
+        link.rank = rank
+        link.level = abs(rank - link.cal["median"]) / link.cal["spread"]
+        assert (link.level >= link.cal["threshold"]) is active, rank
+
+
+def test_radar_motion_alone_reads_moving():
+    eng = MeshEngine(expected_nodes=2)
+    import mmwave, struct
+    def frame(dist):
+        body = struct.pack("<BH", 1, dist) + struct.pack("<16H", *([20] * 16))
+        return (mmwave.REPORT_HEAD + struct.pack("<H", len(body)) + body + mmwave.REPORT_TAIL).hex()
+    t = 0.0
+    for i in range(60):                  # 6 s, target walking 40 -> 100 -> 40
+        t += 0.1
+        eng.feed_line(f"MMWAVE,{int(t*1e6)},{frame(40 + abs((i % 40) - 20) * 3)}", "p", now=t)
+    eng.step(now=t)
+    a = eng.snapshot(now=t)
+    assert a["activity"]["state"] == "MOVING" and a["activity"]["source"] == "RADAR", a["activity"]
+    assert a["radar"]["moving"] is True
+
+    still = MeshEngine(expected_nodes=2)
+    t = 0.0
+    for i in range(60):                  # a seated person: the distance barely moves
+        t += 0.1
+        still.feed_line(f"MMWAVE,{int(t*1e6)},{frame(64 + (i % 3))}", "p", now=t)
+    still.step(now=t)
+    assert still.snapshot(now=t)["activity"]["state"] == "STILL PRESENCE"
+
+
+def _radar_frame(dist, present=1):
+    import mmwave, struct
+    body = struct.pack("<BH", present, dist) + struct.pack("<16H", *([20] * 16))
+    return (mmwave.REPORT_HEAD + struct.pack("<H", len(body)) + body + mmwave.REPORT_TAIL).hex()
+
+
+def test_radar_switching_between_two_seated_people_is_not_motion():
+    """Sitting recording 2026-12-01: one jump 325 -> 105 read as MOVING."""
+    eng = MeshEngine(expected_nodes=2)
+    t = 0.0
+    for i in range(60):
+        t += 0.1
+        eng.feed_line(f"MMWAVE,{int(t*1e6)},{_radar_frame(325 if i < 30 else 105)}", "p", now=t)
+        if i % 5 == 4:
+            eng.step(now=t)
+    assert eng.snapshot(now=t)["activity"]["state"] == "STILL PRESENCE"
+
+
+def test_relayed_copies_do_not_double_count_radar_changes():
+    eng = MeshEngine(expected_nodes=2)
+    t = 0.0
+    for i in range(40):   # local 100,100,...; relayed copies lag and interleave
+        t += 0.1
+        eng.feed_line(f"MMWAVE,{int(t*1e6)},{_radar_frame(100 + (i // 20) * 2)}", "p", now=t)
+        eng.feed_line(f"MMWAVE,{int(t*1e6)},{_radar_frame(100 + ((i - 3) // 20) * 2)},1A:00:00:00:00:09",
+                      "q", now=t + 0.01)
+    d = [x[2] for x in eng.radar_track]
+    assert sum(1 for a, b in zip(d, d[1:]) if a != b) == 1
+
+
+def test_radar_dropout_while_seated_does_not_read_empty():
+    """The radar lost both seated people for 9 s; that read EMPTY."""
+    eng = MeshEngine(expected_nodes=2)
+    t, states = 0.0, []
+    for i in range(300):  # 20 s present, 9 s absent, then present again
+        t += 0.1
+        present = not (200 <= i < 290)
+        eng.feed_line(f"MMWAVE,{int(t*1e6)},{_radar_frame(105 if present else 0, int(present))}", "p", now=t)
+        if i % 5 == 4:
+            eng.step(now=t)
+            states.append(eng.activity["state"])
+    assert "EMPTY" not in states, states
+    # ...but a room that stays empty does clear
+    for i in range(200):
+        t += 0.1
+        eng.feed_line(f"MMWAVE,{int(t*1e6)},{_radar_frame(0, 0)}", "p", now=t)
+    eng.step(now=t)
+    assert eng.activity["state"] == "EMPTY"
+
+
+def test_one_window_over_threshold_is_not_activity():
+    eng = MeshEngine(expected_nodes=2, profile={"created": "2026-12-01T00:00:00", "frames": 64, "links": {}})
+    import mesh_engine, presence_events
+    link = mesh_engine.Link("a", "b", presence_events.EventDetector(0.5, confirm_level=None))
+    link.cal = {"median": 34.2, "spread": 0.72, "threshold": 5.94}
+    events = []
+    for over in (False, True, False, True, True, True, False):
+        link.over_run = link.over_run + 1 if over else 0
+        events.append(link.over_run >= mesh_engine.ACTIVE_RUN)
+    assert events == [False, False, False, False, True, True, False]
+
+
+def test_two_node_mesh():
+    p = mesh_sim.node_positions(2)
+    assert p[0][0] < 0 < p[1][0] and abs(p[0][1]) < 1e-9   # left and right
+    _, s = run(10, sim=mesh_sim.MeshSim(n_nodes=2))
+    last = s[10.0]
+    assert len(last["nodes"]) == 2 and len(last["links"]) == 2
+    assert all(38 <= l["rate"] <= 42 for l in last["links"])
+
+
+def test_node_count_endpoint():
+    import time
+    from fastapi.testclient import TestClient
+    import mesh_server
+
+    runner = mesh_server.Runner(MeshEngine(expected_nodes=3, mode="demo"), None)
+    runner.sim = mesh_sim.MeshSim(n_nodes=3)
+    client = TestClient(mesh_server.build_app(runner))
+    for bad in ({"nodes": 4}, {"nodes": 1}, {"nodes": "3"}, {"nodes": True}, {}):
+        assert client.post("/api/nodes", json=bad).status_code == 400, bad
+
+    # feed a few seconds of 3-node demo, then switch to 2
+    with runner.lock:
+        for node, line, t in runner.sim.lines_until(3.0):
+            runner.engine.feed_line(line, f"sim{node}", runner.sim_start + t)
+    assert len(runner.snapshot()["links"]) == 6
+    assert client.post("/api/nodes", json={"nodes": 2}).json() == {"nodes": 2, "mode": "demo"}
+    with runner.lock:
+        for node, line, t in runner.sim.lines_until(3.0):
+            runner.engine.feed_line(line, f"sim{node}", runner.sim_start + t)
+    snap = runner.snapshot()
+    assert snap["expected_nodes"] == 2
+    assert len(snap["nodes"]) == 2 and len(snap["links"]) == 2, "no ghost node from the 3-node run"
+
+    live = mesh_server.Runner(MeshEngine(expected_nodes=3, mode="live"), None)
+    TestClient(mesh_server.build_app(live)).post("/api/nodes", json={"nodes": 2})
+    assert live.engine.expected_nodes == 2 and live.engine.mode == "live"
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name)

@@ -32,8 +32,11 @@ logs/
 
 # ESP-IDF build output
 ESP32-CSI-Tool/*/build/
+ESP32-CSI-Tool/*/build-*/
 ESP32-CSI-Tool/*/sdkconfig
 ESP32-CSI-Tool/*/sdkconfig.old
+# per-target configs (e.g. mesh/sdkconfig.esp32c3); the tracked inputs are sdkconfig.defaults*
+ESP32-CSI-Tool/*/sdkconfig.esp32*
 
 # Wi-Fi credentials -- never track
 docs/credentials.txt
