@@ -449,7 +449,7 @@ import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 
 // ---------------------------------------------------------------- constants
-const R = 10;                 // platform radius
+const R = 14;                 // platform radius: wide, so the ridges stand well off the boards
 // The board layout comes from the measured distances (setup dialog) and is
 // scaled so the farthest board sits nodeRadius(n) from the centre. Two nodes
 // are drawn closer in so the right-hand one clears the activity panel. The
@@ -459,10 +459,10 @@ const nodeRadius = n => (n === 2 ? 4.6 : 6);
 let positionsM = [];          // metres, centred on the layout's centroid
 let scaleUPM = 3;             // scene units per metre
 const unitsPerM = () => scaleUPM;
-const LAYOUT_KEY = "mesh.layout.v2";
-// 2026-12-03 setup: the radar board (ESP-02) sits between ESP-01 and ESP-03.
-// Guessed, not measured; replace with tape measurements in setup.
-const DEFAULT_LAYOUT = { d12: 1.5, d13: 2.5, d23: 1.5 };
+const LAYOUT_KEY = "mesh.layout.v3";
+// 2026-12-03 setup: the radar board (ESP-02) sits behind and between ESP-01
+// and ESP-03. Guessed, not measured; replace with tape measurements in setup.
+const DEFAULT_LAYOUT = { d12: 2.2, d13: 1.6, d23: 2.2 };
 function layoutProblem(L, n) {
   const names = { d12: "ESP-01 to ESP-02", d13: "ESP-01 to ESP-03", d23: "ESP-02 to ESP-03" };
   for (const k of n === 2 ? ["d12"] : ["d12", "d13", "d23"]) {
@@ -540,7 +540,7 @@ const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.dampingFactor = 0.06;
 controls.minDistance = 8;
-controls.maxDistance = 60;
+controls.maxDistance = 75;
 controls.maxPolarAngle = 1.42;
 controls.target.set(0, 0.6, 0);
 
@@ -608,7 +608,8 @@ void main(){
   vec2 p = position.xz;
   float r = length(p) / uR;
   // calm centre, mountains toward the rim, as on the reference map
-  float h = ridged(p*0.13 + vec2(3.1, 7.7)) * mix(0.12, 3.0, smoothstep(0.32, 0.9, r));
+  // flat floor out to ~60% of the radius, then the range rises
+  float h = ridged(p*0.13 + vec2(3.1, 7.7)) * mix(0.0, 3.4, smoothstep(0.58, 0.92, r));
   h = pow(h, 1.35);
   h *= 1.0 - 0.9*smoothstep(0.93, 1.0, r);
   for (int i = 0; i < 4; i++) {
@@ -654,6 +655,13 @@ void main(){
   float hh = vW.y * 2.4;
   float contour = 1.0 - clamp(abs(fract(hh) - 0.5) / max(fwidth(hh), 1e-4), 0.0, 1.0);
   c += vec3(0.95, 0.62, 0.3) * contour * 0.06 * hn;
+  // floor grid: 1-unit cells, a brighter line every 4, fading out up the ridges
+  vec2 gc = vW.xz;
+  vec2 gw = fwidth(gc);
+  vec2 g1 = 1.0 - clamp(abs(fract(gc - 0.5) - 0.5) / max(gw, 1e-4), 0.0, 1.0);
+  vec2 g4 = 1.0 - clamp(abs(fract(gc / 4.0 - 0.5) - 0.5) / max(gw / 4.0, 1e-4), 0.0, 1.0);
+  float grid = max(g1.x, g1.y) * 0.35 + max(g4.x, g4.y) * 0.65;
+  c += vec3(0.30, 0.42, 0.58) * grid * 0.22 * (1.0 - smoothstep(0.02, 0.25, hn)) * (1.0 - smoothstep(0.7, 0.95, vR));
   // kept below ~1.2 so ACES keeps it orange instead of clipping to white
   c = mix(c, hot * (0.45 + 0.75*diff), clamp(vDist, 0.0, 1.0) * 0.85);
   c += vec3(1.3, 0.8, 0.35) * vRing * 0.9;
@@ -731,7 +739,7 @@ for (let i = 0; i < CLOUD_LAYERS; i++) {
       void main() {
         vec2 p = vW.xz;
         float r = length(p) / uR;
-        float mask = smoothstep(0.5, 0.74, r) * (1.0 - smoothstep(1.08, 1.42, r));
+        float mask = smoothstep(0.66, 0.84, r) * (1.0 - smoothstep(1.08, 1.42, r));
         for (int i = 0; i < 4; i++) { if (i >= uNodeCount) break; mask *= smoothstep(1.2, 2.6, length(p - uNode[i])); }
         if (mask < 0.01) discard;
         vec2 q = p * 0.11;
@@ -1555,9 +1563,9 @@ function renderHud(s) {
 
 // ---------------------------------------------------------------- camera modes
 const PRESETS = {
-  overview: { pos: new THREE.Vector3(0, 14.5, 18.5), rotate: 0 },
-  low: { radius: 16.5, height: 6.2, rotate: 0.35 },
-  intro: { radius: 24, height: 13.5, rotate: 0.9 },
+  overview: { pos: new THREE.Vector3(0, 17, 21.5), rotate: 0 },
+  low: { radius: 19, height: 6.8, rotate: 0.35 },
+  intro: { radius: 30, height: 16, rotate: 0.9 },
 };
 let tween = null;
 let camMode = "overview";
