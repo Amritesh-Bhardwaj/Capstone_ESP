@@ -61,9 +61,27 @@ def parse_args(argv=None):
                     help="0.0.0.0 exposes an unauthenticated stream to the network")
     ap.add_argument("--http-port", type=int, default=8002)
     ap.add_argument("--no-log", action="store_true")
+    ap.add_argument("--reset-after", type=float, default=RESET_AFTER_S,
+                    help="reset a board that has sent nothing for this many seconds (0 = never)")
     ap.add_argument("--profile", default=str(PROFILE),
                     help="link calibration from mesh_calibrate.py (live mode only)")
     return ap.parse_args(argv)
+
+
+# A board on laptop USB froze three times on 2026-12-04 (radar + ESP32 on one
+# port): the port stayed open, nothing arrived, and the page sat on NO SIGNAL
+# until the port was reopened -- which resets the ESP32. The boards print ~70
+# lines/s, so a few seconds of silence is never normal.
+RESET_AFTER_S = 6.0
+RESET_PULSE_S = 0.12
+
+
+def reset_board(ser) -> None:
+    """Pulse EN through the USB-serial RTS line (DTR high keeps IO0 high: normal boot)."""
+    ser.dtr = False
+    ser.rts = True
+    time.sleep(RESET_PULSE_S)
+    ser.rts = False
 
 
 class Runner:
@@ -78,6 +96,8 @@ class Runner:
         self.sim_start = time.time()
         self.log = log_path.open("a") if log_path else None
         self.log_path = log_path
+        self.reset_after = RESET_AFTER_S
+        self.resets: dict = {}
 
     def feed(self, line: str, port: str, now: float | None = None) -> None:
         with self.lock:
@@ -87,6 +107,7 @@ class Runner:
         with self.lock:
             snap = self.engine.snapshot()
         snap["ports"] = dict(self.port_status)
+        snap["board_resets"] = dict(self.resets)
         return snap
 
     def step_loop(self) -> None:
@@ -102,17 +123,27 @@ class Runner:
                 self.log.flush()
             time.sleep(max(STEP_S - (time.time() - started), 0.0))
 
-    def serial_loop(self, port: str, baud: int) -> None:
+    def serial_loop(self, port: str, baud: int, opener=None) -> None:
         import serial  # pyserial
 
+        opener = opener or (lambda: serial.Serial(port, baud, timeout=0.5))
         while self.running:
             try:
-                with serial.Serial(port, baud, timeout=0.5) as ser:
+                with opener() as ser:
                     self.port_status[port] = "open"
+                    last = time.time()
                     while self.running:
                         raw = ser.readline()
                         if raw:
+                            last = time.time()
                             self.feed(raw.decode("ascii", errors="replace").strip(), port)
+                        elif self.reset_after and time.time() - last > self.reset_after:
+                            n = self.resets[port] = self.resets.get(port, 0) + 1
+                            print(f"{port}: silent {time.time() - last:.0f} s, resetting the board "
+                                  f"(reset {n} this session)", flush=True)
+                            self.port_status[port] = f"reset after silence ({n})"
+                            reset_board(ser)
+                            last = time.time()
             except (serial.SerialException, OSError) as exc:
                 # Unplugged or busy: keep the dashboard up and retry.
                 self.port_status[port] = f"error: {exc}"
@@ -202,6 +233,7 @@ def main(argv=None) -> int:
         stamp = dt.datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
         log_path = LOGDIR / f"{stamp}-mesh-session.jsonl"
     runner = Runner(engine, log_path)
+    runner.reset_after = args.reset_after
 
     if args.demo:
         runner.sim = MeshSim(n_nodes=args.nodes)
