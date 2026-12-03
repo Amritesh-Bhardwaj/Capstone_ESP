@@ -1,0 +1,30 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "mesh-demo",
+      "runtimeExecutable": "ESP32-CSI-Tool/csi_env/bin/python",
+      "runtimeArgs": [
+        "ESP32-CSI-Tool/har/dashboard/mesh_server.py",
+        "--demo",
+        "--http-port",
+        "8002"
+      ],
+      "port": 8002
+    },
+    {
+      "name": "mesh-live",
+      "runtimeExecutable": "ESP32-CSI-Tool/csi_env/bin/python",
+      "runtimeArgs": [
+        "ESP32-CSI-Tool/har/dashboard/mesh_server.py",
+        "--ports",
+        "/dev/cu.usbserial-57460201261",
+        "--nodes",
+        "3",
+        "--http-port",
+        "8003"
+      ],
+      "port": 8003
+    }
+  ]
+}

@@ -153,6 +153,14 @@
   .choice .last-tag { position: absolute; top: 10px; right: 10px; font-size: 9px; letter-spacing: 0.18em;
     color: var(--cyan); display: none; }
   .choice.last .last-tag { display: block; }
+  .dims { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px 12px; margin: 0 0 16px; }
+  .dims .label, .dims .hint { grid-column: 1 / -1; }
+  .dims .hint { font-size: 10px; color: var(--dim); }
+  .dims label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: #9aa4b2; }
+  .dims input { font-family: var(--mono); font-size: 13px; color: var(--text); background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+  .dims input:focus-visible { outline: 1px solid var(--cyan); }
+  @media (max-width: 520px) { .dims { grid-template-columns: 1fr; } }
   #setup-err { margin-top: 14px; font-size: 12px; color: var(--hot); }
   #setup-err[hidden] { display: none; }
   .mini { font-size: 10px; letter-spacing: 0.18em; padding: 2px 6px; border-radius: 5px;
@@ -374,8 +382,10 @@
      link's own empty-room baseline (calibrated), or changes sharply against its last 45 s
      (not calibrated). They show <i>which links</i> are disturbed — not where a person stands.</p>
   <p><b>CSI detects motion.</b> A still person is near-invisible to it on this hardware.
-     The <b>radar</b> covers that: its ring and TARGET label mark the target's range from the
-     radar node (distance in cm per the datasheet; not yet checked with a tape). A radar on a
+     The <b>radar</b> covers that: its ring marks every point at the target's distance from the
+     radar node (cm per the datasheet; not yet checked with a tape). The <b>PERSON</b> figure stands on
+     that ring inside the radar's cone, turned toward the most disturbed link; with no disturbed link
+     its direction is unknown. Node spacing follows the distances entered in setup. A radar on a
      power-bank node is relayed over ESP-NOW by whichever node is plugged in.</p>
   <p>The first 45 s of every link is baseline warm-up. <b>NOT ON USB</b>: a node is heard
      but not plugged into this machine (e.g. on a power bank). <b>HEARS NO PEER</b>: plugged in,
@@ -390,6 +400,13 @@
     <h2 id="setup-title">How many ESP32 nodes do you have?</h2>
     <p>Count the boards running the mesh firmware. Every pair of nodes forms two links
        (one each way). The radar rides on one of them, whichever the count.</p>
+    <div class="dims">
+      <span class="label">Distances between boards, metres (tape, centre to centre)</span>
+      <label>ESP-01 ↔ ESP-02 <input id="d12" type="number" inputmode="decimal" step="0.01" min="0.3" max="30"></label>
+      <label>ESP-01 ↔ ESP-03 <input id="d13" type="number" inputmode="decimal" step="0.01" min="0.3" max="30"></label>
+      <label>ESP-02 ↔ ESP-03 <input id="d23" type="number" inputmode="decimal" step="0.01" min="0.3" max="30"></label>
+      <span class="hint">With 2 nodes only the first is used. ESP numbers follow the board MACs, lowest first.</span>
+    </div>
     <div class="choices">
       <button class="choice" data-n="2">
         <span class="last-tag">LAST USED</span>
@@ -428,15 +445,63 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 
 // ---------------------------------------------------------------- constants
 const R = 10;                 // platform radius
-// Nodes sit NODE_RADIUS_M (2 m, mesh_sim) from the centre. Two nodes are drawn
-// closer in so the right-hand one clears the activity panel; the metre scale
-// follows, so the radar ring stays true to the drawn geometry.
+// The board layout comes from the measured distances (setup dialog) and is
+// scaled so the farthest board sits nodeRadius(n) from the centre. Two nodes
+// are drawn closer in so the right-hand one clears the activity panel. The
+// radar ring and the person use the same metre scale, so they stay true to
+// the drawn geometry.
 const nodeRadius = n => (n === 2 ? 4.6 : 6);
-const unitsPerM = n => nodeRadius(n) / 2.0;
+let positionsM = [];          // metres, centred on the layout's centroid
+let scaleUPM = 3;             // scene units per metre
+const unitsPerM = () => scaleUPM;
+const LAYOUT_KEY = "mesh.layout.v2";
+// 2026-12-03 setup: the radar board (ESP-02) sits between ESP-01 and ESP-03.
+// Guessed, not measured; replace with tape measurements in setup.
+const DEFAULT_LAYOUT = { d12: 1.5, d13: 2.5, d23: 1.5 };
+function layoutProblem(L, n) {
+  const names = { d12: "ESP-01 to ESP-02", d13: "ESP-01 to ESP-03", d23: "ESP-02 to ESP-03" };
+  for (const k of n === 2 ? ["d12"] : ["d12", "d13", "d23"]) {
+    const v = L[k];
+    if (!Number.isFinite(v) || v < 0.3 || v > 30) return `${names[k]} must be between 0.3 and 30 m.`;
+  }
+  if (n === 3) {
+    const [a, b, c] = [L.d12, L.d13, L.d23].sort((x, y) => x - y);
+    if (a + b <= c * 1.001)
+      return `These distances cannot form a triangle: the longest (${c} m) must be shorter than the other two together (${(a + b).toFixed(2)} m).`;
+  }
+  return null;
+}
+let layout = (() => {
+  try { const L = JSON.parse(localStorage.getItem(LAYOUT_KEY)); if (L && !layoutProblem(L, 3)) return L; } catch { /* private mode */ }
+  return { ...DEFAULT_LAYOUT };
+})();
+// The radar board (apex) sits at the back centre, facing the camera; the other
+// two stand left and right of it, in ESP-number order. No radar: ESP-01 is apex.
+let apexIdx = 0;
+const dist = (i, j) => layout[`d${Math.min(i, j) + 1}${Math.max(i, j) + 1}`];
+function computeLayout(n) {
+  let P;
+  if (n === 2) P = [new THREE.Vector2(-layout.d12 / 2, 0), new THREE.Vector2(layout.d12 / 2, 0)];
+  else {
+    const k = apexIdx < 3 ? apexIdx : 0;
+    const [i, j] = [0, 1, 2].filter(v => v !== k);
+    const a = dist(i, j) / 2, dl = dist(k, i), dr = dist(k, j);
+    const x = (dl ** 2 - dr ** 2) / (4 * a);
+    const z = -Math.sqrt(Math.max(dl ** 2 - (x + a) ** 2, 0));
+    P = [];
+    P[k] = new THREE.Vector2(x, z); P[i] = new THREE.Vector2(-a, 0); P[j] = new THREE.Vector2(a, 0);
+    // a fourth board or more has no measured place: put it on the rim
+    for (let i = 3; i < n; i++) P.push(new THREE.Vector2(Math.cos(i), Math.sin(i)).multiplyScalar(3));
+  }
+  const c = P.slice(0, Math.min(n, 3)).reduce((s, p) => s.add(p), new THREE.Vector2()).multiplyScalar(1 / Math.min(n, 3));
+  positionsM = P.map(p => p.sub(c));
+  scaleUPM = nodeRadius(n) / Math.max(...positionsM.map(p => p.length()), 0.1);
+}
 const TOWER_H = 2.6;
 const MAX_LINKS = 6;
 const COLORS = {
@@ -488,11 +553,11 @@ composer.addPass(bloom);
 composer.addPass(new OutputPass());
 
 // ---------------------------------------------------------------- node layout
-// same rule as mesh_sim.start_angle: two nodes left/right, three from the back
+// scene position of board i out of n, from the measured layout
+let layoutN = 0;
 function nodePos(i, n) {
-  const start = n === 2 ? 180 : -90;
-  const a = THREE.MathUtils.degToRad(start + i * 360 / Math.max(n, 1));
-  return new THREE.Vector2(Math.cos(a) * nodeRadius(n), Math.sin(a) * nodeRadius(n));
+  if (n !== layoutN) { computeLayout(n); layoutN = n; }
+  return (positionsM[i] || new THREE.Vector2()).clone().multiplyScalar(scaleUPM);
 }
 
 // ---------------------------------------------------------------- terrain
@@ -643,6 +708,49 @@ const floor = new THREE.Mesh(new THREE.PlaneGeometry(160, 160), new THREE.Shader
 floor.rotation.x = -Math.PI / 2;
 floor.position.y = -0.05;
 scene.add(floor);
+
+// ---------------------------------------------------------------- cloud sea
+// A stack of thin noise layers lying between the ridges: the peaks stand out of
+// it, the centre and the boards stay clear, and it spills over the rim.
+const CLOUD_LAYERS = 9;
+for (let i = 0; i < CLOUD_LAYERS; i++) {
+  const k = i / (CLOUD_LAYERS - 1);
+  const layer = new THREE.Mesh(new THREE.PlaneGeometry(R * 3, R * 3).rotateX(-Math.PI / 2), new THREE.ShaderMaterial({
+    uniforms: { uTime: terrainUniforms.uTime, uR: { value: R }, uNode: terrainUniforms.uNode,
+                uNodeCount: terrainUniforms.uNodeCount, uK: { value: k } },
+    transparent: true, depthWrite: false,
+    vertexShader: /* glsl */`varying vec3 vW;
+      void main() { vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+    fragmentShader: /* glsl */`
+      uniform float uTime, uR, uK; uniform vec2 uNode[4]; uniform int uNodeCount;
+      varying vec3 vW;
+      ${NOISE}
+      float fbm2(vec2 p) { float s = 0.0, a = 0.5;
+        for (int i = 0; i < 4; i++) { s += a * (snoise(p) * 0.5 + 0.5); p = p * 2.07 + vec2(1.7, 9.2); a *= 0.5; }
+        return s; }
+      void main() {
+        vec2 p = vW.xz;
+        float r = length(p) / uR;
+        float mask = smoothstep(0.5, 0.74, r) * (1.0 - smoothstep(1.08, 1.42, r));
+        for (int i = 0; i < 4; i++) { if (i >= uNodeCount) break; mask *= smoothstep(1.2, 2.6, length(p - uNode[i])); }
+        if (mask < 0.01) discard;
+        vec2 q = p * 0.11;
+        vec2 warp = vec2(snoise(q * 0.6 + vec2(uTime * 0.025, 0.0)), snoise(q * 0.6 + vec2(4.1, -uTime * 0.02)));
+        float n = fbm2(q + warp * 0.7 + vec2(uTime * 0.035, uTime * 0.012) + uK * 0.35);
+        float body = 1.0 - abs(uK - 0.42) * 1.3;           // thickest low in the stack
+        float dens = smoothstep(0.62 - 0.22 * body, 0.9, n);
+        // seen edge-on a layer reads as a band: thin it at grazing angles
+        float g = abs(normalize(cameraPosition - vW).y);
+        float a = dens * mask * mix(0.35, 1.0, smoothstep(0.05, 0.45, g)) * 0.2;
+        if (a < 0.004) discard;
+        vec3 under = vec3(0.11, 0.065, 0.05);              // warm from the ridges below
+        vec3 top = vec3(0.36, 0.38, 0.47);                 // moonlit tops, under the bloom threshold
+        gl_FragColor = vec4(mix(under, top, uK * (0.5 + 0.5 * smoothstep(0.6, 0.95, n))), a);
+      }`,
+  }));
+  layer.position.y = 0.55 + k * 1.9;
+  scene.add(layer);
+}
 
 // ---------------------------------------------------------------- towers
 function towerSegments(h) {
@@ -836,6 +944,8 @@ function ensureTowers(n) {
 function applyState(s) {
   latest = s;
   const n = Math.max(s.expected_nodes || 3, s.nodes.length);
+  const radarIdx = s.nodes.findIndex(nd => nd.radar);
+  if (radarIdx >= 0 && radarIdx !== apexIdx) { apexIdx = radarIdx; layoutN = 0; }
   ensureTowers(n);
   const idx = new Map(s.nodes.map(nd => [nd.mac, nd.index]));
 
@@ -896,6 +1006,8 @@ function applyState(s) {
   }
 
   const radarTower = s.radar && s.radar.node ? towers[idx.get(s.radar.node)] : null;
+  const now = performance.now() / 1000;
+  person.moving = s.activity.state === "MOVING";
   if (radarTower && s.radar.present && s.radar.distance_raw > 0) {
     // raw distance is treated as cm (S3KM1110 datasheet); unverified on this unit
     const range = Math.min(s.radar.distance_raw / 100 * unitsPerM(n), R * 1.6);
@@ -904,14 +1016,27 @@ function applyState(s) {
     terrainUniforms.uRadarPos.value.set(pos.x, pos.z);
     terrainUniforms.uRadarDist.value = range;
     radarOnTarget = 1;
-    // the label sits on the ring, on the side facing the room's centre
-    const dir = new THREE.Vector2(-pos.x, -pos.z);
-    if (dir.lengthSq() < 1e-6) dir.set(1, 0);
-    dir.normalize().multiplyScalar(range);
-    targetPoint.set(pos.x + dir.x, 0.9, pos.z + dir.y);
-    targetTag.innerHTML = `TARGET<span class="s">~${(s.radar.distance_raw / 100).toFixed(2)} m · ${esc(s.radar.node_id || "radar")}</span>`;
+    // The radar gives distance only: the person stands on its ring, inside its
+    // cone (which faces the platform centre), turned toward the most disturbed
+    // link. With no link over its baseline the direction is unknown and the
+    // last one is kept (the cone's centre line at first).
+    const R0 = new THREE.Vector2(pos.x, pos.z);
+    const f = R0.clone().negate();
+    if (f.lengthSq() < 1e-6) f.set(0, 1);
+    f.normalize();
+    const b = estimateBearing(R0, f, range, n);
+    if (b) { person.thetaTarget = b.theta; person.bearingKnown = true; person.via = b.via; }
+    else if (!person.bearingKnown) person.thetaTarget = 0;
+    person.radar = R0; person.dir = f; person.rangeTarget = range;
+    person.meters = s.radar.distance_raw / 100; person.node = s.radar.node_id || "radar";
+    person.lastSeen = now; person.onTarget = 1;
   } else {
     radarOnTarget = 0;
+    // the radar dropped out but the engine still holds a seated person
+    const held = (s.activity.state === "STILL PRESENCE" || s.activity.state === "MOVING")
+      && now - person.lastSeen < RADAR_KEEP_S;
+    person.onTarget = held ? 0.45 : 0;
+    if (now - person.lastSeen > RADAR_KEEP_S) person.bearingKnown = false;
   }
   renderHud(s);
 }
@@ -920,7 +1045,261 @@ const motionTags = new Map();          // "i|j" -> label element
 const targetTag = document.createElement("div");
 targetTag.className = "tag target";
 document.body.appendChild(targetTag);
-const targetPoint = new THREE.Vector3();
+
+// ---------------------------------------------------------------- person
+const RADAR_HALF_FOV = THREE.MathUtils.degToRad(45);   // the radar fan drawn on each tower
+const RADAR_KEEP_S = 15;                                // mesh_engine.RADAR_KEEP_S
+const person = { on: 0, onTarget: 0, range: 0, rangeTarget: 0, theta: 0, thetaTarget: 0, bearingKnown: false,
+  via: null, radar: null, dir: null, meters: 0, node: "", moving: false, lastSeen: -Infinity };
+
+// Along the radar ring, the point that lies deepest in the disturbed links'
+// Fresnel zones (|PA| + |PB| - |AB| small); null when no link is clearly
+// above its empty-room baseline.
+function estimateBearing(Rp, f, d, n) {
+  let best = null, bestScore = 0, via = null;
+  const sigma = 0.15 * unitsPerM();
+  for (let k = -36; k <= 36; k++) {
+    const th = k / 36 * RADAR_HALF_FOV;
+    const P = new THREE.Vector2(f.x * Math.cos(th) - f.y * Math.sin(th), f.x * Math.sin(th) + f.y * Math.cos(th))
+      .multiplyScalar(d).add(Rp);
+    let score = 0, top = 0, topLabel = null;
+    for (const arc of arcs.values()) {
+      if (arc.ri === undefined || !arc.live) continue;
+      const e = Math.max(arc.dTarget - 0.3, 0);      // disturbance 0.5 = the link's threshold
+      if (!e) continue;
+      const A = nodePos(arc.ri, n), B = nodePos(arc.ti, n);
+      const ex = P.distanceTo(A) + P.distanceTo(B) - A.distanceTo(B);
+      const w = e * Math.exp(-(ex * ex) / (2 * sigma * sigma));
+      score += w;
+      if (w > top) { top = w; topLabel = arc.label; }
+    }
+    score -= 0.002 * (th / RADAR_HALF_FOV) ** 2;     // ties go to the centre line
+    if (score > bestScore) { bestScore = score; best = th; via = topLabel; }
+  }
+  return best === null ? null : { theta: best, via };
+}
+
+// ---- the shade: a person made of shadow. It condenses out of a dark cocoon
+// where the radar puts the person, and collapses back into it when they leave.
+const SHADE_EDGE = new THREE.Color(0.32, 0.36, 1.9), SHADE_EDGE_MOVING = new THREE.Color(0.62, 0.36, 2.2);
+const SS = THREE.MathUtils.smoothstep;
+const NOISE3 = /* glsl */`
+float h3(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
+float vnoise(vec3 p) {
+  vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(h3(i), h3(i + vec3(1,0,0)), f.x), mix(h3(i + vec3(0,1,0)), h3(i + vec3(1,1,0)), f.x), f.y),
+             mix(mix(h3(i + vec3(0,0,1)), h3(i + vec3(1,0,1)), f.x), mix(h3(i + vec3(0,1,1)), h3(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+float fbm(vec3 p) { return 0.55 * vnoise(p) + 0.3 * vnoise(p * 2.1) + 0.15 * vnoise(p * 4.3); }`;
+
+const shadeU = { uTime: { value: 0 }, uEdge: { value: SHADE_EDGE.clone() }, uGlow: { value: 1 }, uForm: { value: 0 } };
+// A rigged human (three.js example "Xbot", idle + walk clips), drawn as dark
+// smoke: near-black body, thin lit edge, and a surface that burns away along
+// noise while it forms or collapses.
+const PERSON_MODEL = "https://cdn.jsdelivr.net/gh/mrdoob/three.js@r160/examples/models/gltf/Xbot.glb";
+const SHADE_H = 3.3;                     // figure height in scene units
+const shadeMat = new THREE.MeshStandardMaterial({ color: 0x000000 });
+shadeMat.onBeforeCompile = sh => {
+  Object.assign(sh.uniforms, shadeU);
+  sh.vertexShader = "varying vec3 vShadeW;\n" + sh.vertexShader.replace("#include <project_vertex>",
+    "#include <project_vertex>\n  vShadeW = (modelMatrix * vec4(transformed, 1.0)).xyz;");
+  sh.fragmentShader = "uniform float uTime, uGlow, uForm; uniform vec3 uEdge; varying vec3 vShadeW;\n" + NOISE3 + "\n" +
+    sh.fragmentShader
+      .replace("#include <clipping_planes_fragment>", /* glsl */`#include <clipping_planes_fragment>
+        float sn = fbm(vShadeW * 2.3 + vec3(0.0, -uTime * 1.3, 0.0));
+        float sd = sn - ((1.0 - uForm) * 1.1 - 0.06);
+        if (sd < 0.0) discard;`)
+      .replace("#include <dithering_fragment>", /* glsl */`
+        float srim = pow(1.0 - abs(dot(normalize(normal), normalize(vViewPosition))), 2.5);
+        vec3 scol = vec3(0.016, 0.011, 0.03) + vec3(0.03, 0.018, 0.06) * smoothstep(0.62, 0.85, sn);
+        scol += uEdge * uGlow * srim * 0.18;
+        scol += uEdge * 1.8 * (1.0 - smoothstep(0.0, 0.07, sd)) * step(uForm, 0.995);
+        gl_FragColor = vec4(scol, 1.0);`);
+};
+
+const shadowFig = new THREE.Group();     // placed on the floor at the estimate, faces +z
+let mixer = null, actIdle = null, actWalk = null, walkW = 0, figYaw = 0;
+new GLTFLoader().load(PERSON_MODEL, gltf => {
+  const model = gltf.scene;
+  model.traverse(o => { if (o.isMesh) { o.material = shadeMat; o.frustumCulled = false; } });
+  model.scale.setScalar(SHADE_H / 1.8);   // the model is ~1.8 m tall (its skinned bounds are unreliable)
+  shadowFig.add(model);
+  mixer = new THREE.AnimationMixer(model);
+  const clip = name => gltf.animations.find(a => a.name === name);
+  actIdle = mixer.clipAction(clip("idle")).play();
+  actWalk = mixer.clipAction(clip("walk")).play();
+  actWalk.setEffectiveWeight(0);
+}, undefined, err => console.error("person model failed to load", err));
+shadowFig.visible = false;
+scene.add(shadowFig);
+
+// the cocoon of twisting smoke it condenses out of and collapses into
+const orbU = { uTime: shadeU.uTime, uEdge: shadeU.uEdge, uAmt: { value: 0 } };
+const orb = new THREE.Mesh(new THREE.SphereGeometry(1, 64, 40), new THREE.ShaderMaterial({
+  uniforms: orbU, transparent: true, depthWrite: false,
+  vertexShader: /* glsl */`uniform float uTime; varying vec3 vN, vV, vL;
+    ${NOISE3}
+    void main() { vL = position;
+      // a lumpy, boiling shell rather than a clean ellipsoid
+      vec3 p = position * (1.0 + 0.35 * (vnoise(position * 1.8 + vec3(0.0, -uTime * 1.5, uTime * 0.7)) - 0.5));
+      vec4 w = modelMatrix * vec4(p, 1.0);
+      vN = normalize(mat3(modelMatrix) * normal); vV = normalize(cameraPosition - w.xyz);
+      gl_Position = projectionMatrix * viewMatrix * w; }`,
+  fragmentShader: /* glsl */`
+    uniform float uTime, uAmt; uniform vec3 uEdge; varying vec3 vN, vV, vL;
+    ${NOISE3}
+    void main() {
+      float tw = uTime * 1.8 + vL.y * 2.5;                      // twist, faster than it rises
+      vec3 q = vec3(vL.x * cos(tw) - vL.z * sin(tw), vL.y, vL.x * sin(tw) + vL.z * cos(tw));
+      float n = fbm(q * 2.6 + vec3(0.0, -uTime * 1.2, 0.0));
+      float rim = 1.0 - abs(dot(normalize(vN), normalize(vV)));
+      float a = uAmt * smoothstep(0.4, 0.66, n) * mix(0.45, 0.95, rim);
+      if (a < 0.01) discard;
+      vec3 col = vec3(0.008, 0.006, 0.016) + uEdge * (pow(rim, 4.0) * 0.3 + smoothstep(0.72, 0.85, n) * 0.12);
+      gl_FragColor = vec4(col, a);
+    }`,
+}));
+orb.visible = false;
+scene.add(orb);
+
+// the stain of shadow it stands in
+const flatVert = /* glsl */`varying vec2 vP; void main() { vP = position.xz;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`;
+const pool = new THREE.Mesh(new THREE.CircleGeometry(1, 96).rotateX(-Math.PI / 2), new THREE.ShaderMaterial({
+  uniforms: { uTime: shadeU.uTime, uEdge: shadeU.uEdge, uGlow: shadeU.uGlow }, transparent: true, depthWrite: false,
+  vertexShader: flatVert,
+  fragmentShader: /* glsl */`
+    uniform float uTime, uGlow; uniform vec3 uEdge; varying vec2 vP;
+    ${NOISE3}
+    void main() {
+      float r = length(vP), a = atan(vP.y, vP.x);
+      float edge = 0.7 + 0.3 * fbm(vec3(cos(a) * 2.2, sin(a) * 2.2, uTime * 0.45));
+      if (r > edge) discard;
+      float k = r / edge, s = uTime * 0.6 + k * 3.0;
+      vec2 q = mat2(cos(s), -sin(s), sin(s), cos(s)) * vP;     // a slow inward spiral
+      float swirl = fbm(vec3(q * 3.0, uTime * 0.2));
+      vec3 col = vec3(0.006, 0.003, 0.012)
+               + uEdge * uGlow * (smoothstep(0.8, 1.0, k) * 0.26 + smoothstep(0.62, 0.85, swirl) * 0.1);
+      gl_FragColor = vec4(col, mix(0.92, 0.5, smoothstep(0.82, 1.0, k)));
+    }`,
+}));
+pool.visible = false;
+scene.add(pool);
+
+// a ring of shadow that runs out across the ground when it lands or leaves
+const waveU = { uP: { value: 1 }, uEdge: shadeU.uEdge };
+const wave = new THREE.Mesh(new THREE.CircleGeometry(1, 128).rotateX(-Math.PI / 2), new THREE.ShaderMaterial({
+  uniforms: waveU, transparent: true, depthWrite: false,
+  vertexShader: flatVert,
+  fragmentShader: /* glsl */`
+    uniform float uP; uniform vec3 uEdge; varying vec2 vP;
+    void main() {
+      float r = length(vP);
+      float band = exp(-pow((r - uP) / 0.014, 2.0));
+      float wake = smoothstep(uP - 0.3, uP, r) * step(r, uP);
+      float a = (band * 0.8 + wake * 0.4) * (1.0 - uP);
+      if (a < 0.01) discard;
+      gl_FragColor = vec4(vec3(0.01, 0.005, 0.02) * wake + uEdge * band * 0.7, a);
+    }`,
+}));
+wave.visible = false;
+scene.add(wave);
+let waveT = 1;
+
+// smoke: soft dark puffs (they cover what is behind) and a few violet embers (they add light)
+const PUFF_N = 520;
+const puffGeo = new THREE.BufferGeometry();
+puffGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(PUFF_N * 3), 3));
+for (const name of ["aSize", "aAlpha", "aTone", "aSeed"]) puffGeo.setAttribute(name, new THREE.BufferAttribute(new Float32Array(PUFF_N), 1));
+const puffU = { uScale: { value: 400 }, uEdge: shadeU.uEdge };
+const puffPoints = new THREE.Points(puffGeo, new THREE.ShaderMaterial({
+  uniforms: puffU, transparent: true, depthWrite: false,
+  blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+  vertexShader: /* glsl */`
+    attribute float aSize, aAlpha, aTone, aSeed; uniform float uScale;
+    varying float vA, vTone, vSeed;
+    void main() {
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      gl_PointSize = aSize * uScale / -mv.z;
+      vA = aAlpha; vTone = aTone; vSeed = aSeed;
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: /* glsl */`
+    uniform vec3 uEdge; varying float vA, vTone, vSeed;
+    ${NOISE3}
+    void main() {
+      vec2 c = gl_PointCoord - 0.5;
+      float r = length(c) * 2.0;
+      if (r > 1.0 || vA < 0.005) discard;
+      float soft = pow(1.0 - r, 1.5);
+      if (vTone < 0.5) soft *= 0.45 + 1.1 * vnoise(vec3(c * 5.0, vSeed));   // wispy, not a disc
+      float a = clamp(soft * vA, 0.0, 1.0);
+      vec3 col = mix(vec3(0.02, 0.012, 0.035), uEdge * 0.9, vTone);
+      gl_FragColor = vec4(col * a, a * (1.0 - vTone * 0.85));             // premultiplied
+    }`,
+}));
+puffPoints.frustumCulled = false;
+scene.add(puffPoints);
+// mode 0 drifts up off the figure, 1 spirals in to form it, 2 blows outward as it goes
+const puffs = Array.from({ length: PUFF_N }, () => ({ life: 0, max: 1, mode: 0, x: 0, y: 0, z: 0,
+  vx: 0, vy: 0, vz: 0, s0: 0, s1: 0, a: 0, tone: 0, seed: 0 }));
+const puffDebt = [0, 0, 0];
+let puffNext = 0;
+
+function spawnPuff(mode, cx, cz) {
+  let m = null;
+  for (let k = 0; k < PUFF_N; k++) {
+    const c = puffs[(puffNext + k) % PUFF_N];
+    if (c.life <= 0) { m = c; puffNext = (puffNext + k + 1) % PUFF_N; break; }
+  }
+  if (!m) return;
+  const a = Math.random() * Math.PI * 2, ember = Math.random() < 0.16, rnd = Math.random;
+  if (mode === 1) {
+    const rr = 2.4 + rnd() * 1.6;
+    Object.assign(m, { x: cx + Math.cos(a) * rr, y: 0.3 + rnd() * 2.8, z: cz + Math.sin(a) * rr,
+      vx: -Math.sin(a) * 3.5, vy: 0, vz: Math.cos(a) * 3.5, s0: 1.1, s1: 0.45, a: 0.6, max: 1.5 });
+  } else if (mode === 2) {
+    const sp = 3.5 + rnd() * 3;
+    Object.assign(m, { x: cx + Math.cos(a) * 0.25, y: 0.3 + rnd() * 2.8, z: cz + Math.sin(a) * 0.25,
+      vx: Math.cos(a) * sp, vy: 0.4 + rnd() * 0.6, vz: Math.sin(a) * sp, s0: 0.5, s1: 2.0, a: 0.65, max: 0.9 + rnd() * 0.6 });
+  } else {
+    const rr = 0.1 + rnd() * 0.35;
+    Object.assign(m, { x: cx + Math.cos(a) * rr, y: 0.1 + rnd() * 3.0, z: cz + Math.sin(a) * rr,
+      vx: Math.cos(a) * 0.25, vy: 0.45 + rnd() * 0.6, vz: Math.sin(a) * 0.25, s0: 0.5, s1: 1.6, a: 0.5, max: 1.6 + rnd() * 1.2 });
+  }
+  if (ember) Object.assign(m, { s0: 0.06 + rnd() * 0.05, s1: 0.04, a: 1, vy: m.vy + 0.8 });
+  m.mode = mode; m.tone = ember ? 1 : 0; m.seed = rnd() * 50; m.life = m.max;
+}
+
+function updatePuffs(dt, cx, cz) {
+  const P = puffGeo.attributes;
+  for (let i = 0; i < PUFF_N; i++) {
+    const m = puffs[i];
+    if (m.life > 0) {
+      m.life -= dt;
+      if (m.mode === 1) {
+        // pulled in toward the figure's axis, swirling round it
+        const dx = cx - m.x, dz = cz - m.z, dy = 1.7 - m.y, d = Math.max(Math.hypot(dx, dz), 0.1);
+        m.vx += (dx / d * 16 - dz / d * 5) * dt; m.vz += (dz / d * 16 + dx / d * 5) * dt; m.vy += dy * 5 * dt;
+        const k = Math.exp(-2.2 * dt); m.vx *= k; m.vy *= k; m.vz *= k;
+        if (d < 0.3) m.life = Math.min(m.life, 0.12);
+      } else {
+        const k = Math.exp(-(m.mode === 2 ? 2.2 : 0.4) * dt);
+        m.vx *= k; m.vz *= k; m.vy = m.vy * k + 0.25 * dt;
+      }
+      m.x += m.vx * dt; m.y += m.vy * dt; m.z += m.vz * dt;
+    }
+    const age = m.life > 0 ? 1 - m.life / m.max : 1;
+    const env = m.life > 0 ? Math.min(1, age * 6) * Math.min(1, (m.life / m.max) * 2.5) : 0;
+    P.position.setXYZ(i, m.x, m.y, m.z);
+    P.aSize.setX(i, m.s0 + (m.s1 - m.s0) * age);
+    P.aAlpha.setX(i, m.a * env);
+    P.aTone.setX(i, m.tone);
+    P.aSeed.setX(i, m.seed);
+  }
+  for (const k of ["position", "aSize", "aAlpha", "aTone", "aSeed"]) P[k].needsUpdate = true;
+}
+const personPoint = new THREE.Vector3();
 
 function placeTag(el, world, visible) {
   if (!visible) { el.style.display = "none"; return; }
@@ -1255,12 +1634,17 @@ function openSetup(dismissable) {
   const last = readLast();
   setupEl.querySelectorAll(".choice").forEach(b => b.classList.toggle("last", Number(b.dataset.n) === last));
   $("setup-err").hidden = true;
+  for (const k of ["d12", "d13", "d23"]) $(k).value = layout[k];
   setupEl.hidden = false;
   (setupEl.querySelector(".choice.last") || setupEl.querySelector(".choice")).focus();
 }
 
 async function chooseNodes(n) {
   const err = $("setup-err");
+  const L = { d12: parseFloat($("d12").value), d13: parseFloat($("d13").value), d23: parseFloat($("d23").value) };
+  if (n === 2 && layoutProblem(L, 3)) { L.d13 = layout.d13; L.d23 = layout.d23; }
+  const problem = layoutProblem(L, n);
+  if (problem) { err.textContent = problem; err.hidden = false; return; }
   try {
     const r = await fetch("/api/nodes", { method: "POST", headers: { "Content-Type": "application/json" },
                                           body: JSON.stringify({ nodes: n }) });
@@ -1272,6 +1656,9 @@ async function chooseNodes(n) {
   }
   writeLast(n);
   chosenNodes = n;
+  layout = L;
+  try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(L)); } catch { /* private mode */ }
+  layoutN = 0;                       // recompute positions from the new distances
   setupEl.hidden = true;
   ensureTowers(n);
   goTo("overview", 2.6);
@@ -1282,7 +1669,7 @@ setupEl.querySelectorAll(".choice").forEach(b => b.addEventListener("click", () 
 setupEl.addEventListener("keydown", e => {
   if (e.key === "Escape" && setupDismissable) setupEl.hidden = true;
   if (e.key === "Tab") {   // keep focus inside the dialog
-    const items = [...setupEl.querySelectorAll(".choice")];
+    const items = [...setupEl.querySelectorAll("input, .choice")];
     const i = items.indexOf(document.activeElement);
     e.preventDefault();
     items[(i + (e.shiftKey ? items.length - 1 : 1)) % items.length].focus();
@@ -1330,7 +1717,74 @@ function frame() {
     if (on) { el.arc.curve.getPoint(0.5, midPoint); midPoint.y += 0.9; }
     placeTag(el, midPoint, on);
   }
-  placeTag(targetTag, targetPoint, terrainUniforms.uRadarOn.value > 0.5);
+  person.on += (person.onTarget - person.on) * Math.min(1, dt * 3);
+  person.range += (person.rangeTarget - person.range) * Math.min(1, dt * 2.5);
+  person.theta += (person.thetaTarget - person.theta) * Math.min(1, dt * 1.8);
+  // arrive over ~1.5 s when the radar finds someone, leave over ~1.25 s after
+  const riseTarget = person.radar && person.onTarget > 0 ? 1 : 0;
+  const prevRise = person.rise || 0;
+  person.rise = Math.min(Math.max(prevRise + (riseTarget ? dt / 1.5 : -dt / 1.25), 0), 1);
+  const rise = person.rise, arriving = rise > prevRise, leaving = rise < prevRise;
+  const form = SS(rise, 0.38, 0.9);                          // how solid the figure is
+  const cocoon = Math.pow(Math.sin(Math.PI * rise), 0.7);    // only during the transition
+  shadeU.uEdge.value.lerp(person.moving ? SHADE_EDGE_MOVING : SHADE_EDGE, Math.min(1, dt * 4));
+  shadeU.uGlow.value = 0.45 + 0.55 * person.on;              // dimmer while only held
+  shadeU.uTime.value = t;
+  shadeU.uForm.value = form;
+  let px = 0, pz = 0, out = false;
+  if (person.radar) {
+    const f = person.dir, th = person.theta;
+    px = person.radar.x + (f.x * Math.cos(th) - f.y * Math.sin(th)) * person.range;
+    pz = person.radar.y + (f.x * Math.sin(th) + f.y * Math.cos(th)) * person.range;
+    // farther than the map reaches: pin the figure to the rim and say so
+    const rimR = R * 0.9;
+    out = Math.hypot(px, pz) > rimR;
+    if (out) { const k = rimR / Math.hypot(px, pz); px *= k; pz *= k; }
+  }
+  shadowFig.visible = !!person.radar && form > 0.001;
+  orb.visible = !!person.radar && cocoon > 0.01;
+  pool.visible = !!person.radar && rise > 0.001;
+  if (person.radar) {
+    shadowFig.position.set(px, 0.08, pz);
+    // walking: face the way it moves; standing: face the radar that sees it
+    const vx = (px - (person.px ?? px)) / Math.max(dt, 1e-3), vz = (pz - (person.pz ?? pz)) / Math.max(dt, 1e-3);
+    person.vx = (person.vx || 0) * 0.9 + vx * 0.1; person.vz = (person.vz || 0) * 0.9 + vz * 0.1;
+    person.px = px; person.pz = pz;
+    const walking = Math.hypot(person.vx, person.vz) > 0.25;
+    const yaw = walking ? Math.atan2(person.vx, person.vz) : Math.atan2(person.radar.x - px, person.radar.y - pz);
+    figYaw += Math.atan2(Math.sin(yaw - figYaw), Math.cos(yaw - figYaw)) * Math.min(1, dt * 4);
+    shadowFig.rotation.y = figYaw;
+    walkW += ((walking || person.moving ? 1 : 0) - walkW) * Math.min(1, dt * 3);
+    if (mixer) { actWalk.setEffectiveWeight(walkW); actIdle.setEffectiveWeight(1 - walkW); mixer.update(dt); }
+    orb.position.set(px, 1.65, pz);
+    orb.scale.set(1.3 * cocoon, 1.95 * cocoon, 1.3 * cocoon);
+    orbU.uAmt.value = cocoon;
+    pool.position.set(px, 0.13, pz);
+    pool.scale.setScalar(0.2 + 1.05 * SS(rise, 0, 0.4) + 0.9 * cocoon + 0.05 * Math.sin(t * 2));
+    // lands: a ring runs out as it takes form; leaves: as the cocoon closes
+    if ((arriving && prevRise < 0.55 && rise >= 0.55) || (leaving && prevRise > 0.1 && rise <= 0.1)) {
+      waveT = 0; wave.position.set(px, 0.15, pz);
+      for (let k = 0; k < 45; k++) spawnPuff(2, px, pz);
+    }
+    personPoint.set(px, SHADE_H + 0.55, pz);
+    targetTag.innerHTML = `${person.onTarget < 1 ? "PERSON · LAST SEEN" : "PERSON"}<span class="s">~${person.meters.toFixed(2)} m from ${esc(person.node)}` +
+      ` · ${out ? "beyond the map edge" : person.bearingKnown ? `toward ${esc(person.via || "link")}` : "direction unknown"}</span>`;
+    targetTag.style.color = person.moving ? "#d08cff" : "#a98bff";
+    // smoke: drifting off it while there, spiralling in as it forms, blown out as it goes
+    puffDebt[0] += dt * (person.moving ? 55 : 28) * form;
+    puffDebt[1] += arriving && rise < 0.75 ? dt * 260 * cocoon : 0;
+    puffDebt[2] += leaving ? dt * 300 * cocoon : 0;
+    for (let mode = 0; mode < 3; mode++) {
+      puffDebt[mode] = Math.min(puffDebt[mode], 40);
+      while (puffDebt[mode] >= 1) { puffDebt[mode] -= 1; spawnPuff(mode, px, pz); }
+    }
+  }
+  placeTag(targetTag, personPoint, !!person.radar && form > 0.6);
+  updatePuffs(dt, px, pz);
+  waveT = Math.min(waveT + dt / 1.1, 1);
+  wave.visible = waveT < 1;
+  waveU.uP.value = 1 - Math.pow(1 - waveT, 3);
+  wave.scale.setScalar(6.5);
 
   // a hidden or collapsed pane has a zero-size drawing buffer; rendering into
   // it only produces GL_INVALID_FRAMEBUFFER_OPERATION warnings. If the page
@@ -1349,7 +1803,13 @@ function onResize() {
   camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
   composer.setSize(innerWidth, innerHeight);
+  setPuffScale();
 }
+// world-size smoke puffs: pixels per unit at depth 1
+function setPuffScale() {
+  puffU.uScale.value = renderer.getDrawingBufferSize(new THREE.Vector2()).y * 0.5 / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+}
+setPuffScale();
 addEventListener("resize", onResize);
 
 // a slow orbit behind the dialog; choosing a count flies in to the overview
